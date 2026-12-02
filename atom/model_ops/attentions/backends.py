@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 if TYPE_CHECKING:
+    from atom.model_ops.attention_mla import MLAModules
     from atom.distributed.pcp_utils import PcpBalGroup
     from atom.kv_transfer.disaggregation.types import KVTransferTensors
 
@@ -26,7 +27,6 @@ from atom.model_engine.page_unit_checkpoint import (
 )
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_engine.state_runtime import StateTransfer
-from atom.model_ops.attention_mla import MLAModules
 from atom.model_ops.attentions.pool_layout.paged_state_copy import (
     DescriptorStaging,
     launch_copy_descriptor,
@@ -1749,7 +1749,7 @@ class AttentionImpl(nn.Module):
         num_kv_heads: int | None = None,
         kv_cache_dtype: str = "auto",
         layer_num: int = 0,
-        mla_modules: MLAModules = None,
+        mla_modules: "MLAModules" = None,
     ) -> None:
         raise NotImplementedError
 

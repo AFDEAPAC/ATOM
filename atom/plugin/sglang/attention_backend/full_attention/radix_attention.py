@@ -9,15 +9,19 @@
 # attention layer
 
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch import nn
 
-from atom.model_ops.attention_mla import MLAModules
 from atom.model_ops.base_attention import BaseAttention
 from atom.model_ops.layernorm import GemmaRMSNorm, fused_qk_norm
 from atom.model_ops.utils import atom_parameter
 from atom.models.utils import maybe_prefix
 from atom.plugin.prepare import is_plugin_mode, is_sglang
+
+if TYPE_CHECKING:
+    from atom.model_ops.attention_mla import MLAModules
 
 
 class RadixAttention(BaseAttention):
@@ -36,7 +40,7 @@ class RadixAttention(BaseAttention):
         kv_cache_dtype="bf16",
         layer_num=0,
         use_mla: bool = False,
-        mla_modules: MLAModules | None = None,
+        mla_modules: "MLAModules | None" = None,
         sinks: nn.Parameter | None = None,
         per_layer_sliding_window: int | None = None,
         rotary_emb: torch.nn.Module | None = None,

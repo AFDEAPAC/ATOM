@@ -6,14 +6,21 @@ import functools
 import logging
 import os
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
 import torch
 import triton
 import triton.language as tl
 from aiter import dtypes
-from aiter.ops.triton.gluon.pa_decode_gluon import (
-    pa_decode_gluon_supports_arch,
-)
+
+try:
+    from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon_supports_arch
+except ImportError:
+    # Older production AITER has no capability query. Keep optional Gluon off.
+    def pa_decode_gluon_supports_arch():
+        return False
+
+
 from torch import nn
 
 from atom.config import get_current_atom_config
@@ -22,10 +29,21 @@ from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import eager_region
 from atom.utils.selector import Family, get_attn_backend
 
-from .attention_mla import MLAAttention, MLAModules, _mla_output_width
 from .sp_attention import attention_fp8_fake, gather_heads, ulysses_attention
 
+if TYPE_CHECKING:
+    from .attention_mla import MLAModules
+
 logger = logging.getLogger("atom")
+
+
+def __getattr__(name):
+    # Qwen's GDN/QSA does not need the newer AITER MLA kernels.
+    if name in {"MLAAttention", "MLAModules", "_mla_output_width"}:
+        from . import attention_mla
+
+        return getattr(attention_mla, name)
+    raise AttributeError(name)
 
 
 def _warn_removed_flydsl_plan_env() -> None:
@@ -995,6 +1013,8 @@ def fake_(
     # If we fusion rmsnorm and quant, the input dtype is fp8, but actually we use bf16 for output.
     atom_config = get_current_atom_config()
     if use_mla:
+        from .attention_mla import _mla_output_width
+
         bound = atom_config.compilation_config.static_forward_context[layer_name]
         impl = getattr(bound, "impl", bound)
         output_shape[-1] = _mla_output_width(impl, atom_config.hf_config.hidden_size)
@@ -1028,6 +1048,8 @@ def unified_attention_with_output_base(
     if fwd_ctx.tr_graph != "record" and not fwd_ctx.in_hipgraph:
         return _attention(q, q_scale, k, v, positions, layer_name, use_mla, qkv)
     if use_mla:
+        from .attention_mla import MLAAttention
+
         atom_config = get_current_atom_config()
         impl = atom_config.compilation_config.static_forward_context[layer_name].impl
         if isinstance(impl, MLAAttention) and impl.records_prefill_split():
@@ -1151,7 +1173,7 @@ class BaseAttention(nn.Module, ABC):
         kv_cache_dtype="bf16",
         layer_num=0,
         use_mla: bool = False,
-        mla_modules: MLAModules | None = None,
+        mla_modules: "MLAModules | None" = None,
         sinks: nn.Parameter | None = None,
         per_layer_sliding_window: int | None = None,
         rotary_emb: torch.nn.Module | None = None,

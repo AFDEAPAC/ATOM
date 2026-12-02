@@ -57,39 +57,30 @@ _ATOM_SUPPORTED_MODELS = _LazyModelRegistry(
 )
 
 if is_sglang():
-    from atom.models.deepseek_v4 import DeepseekV4ForCausalLM
-    from atom.models.eagle3_llama import Eagle3LlamaModel
-    from atom.models.kimi_k3 import KimiK3ForCausalLM
-    from atom.models.kimi_k25 import KimiK25ForCausalLM
-    from atom.models.qwen3_5 import (
-        Qwen3_5ForCausalLM,
-        Qwen3_5MoeForCausalLM,
-    )
-    from atom.models.qwen3_next import Qwen3NextForCausalLM
-    from atom.models.qwen4_exp import Qwen4ExpForConditionalGeneration
-
+    # Keep plugin registration lazy too: Qwen serving must not require kernels
+    # belonging exclusively to DeepSeek/Kimi models on newer AITER branches.
     _ATOM_SUPPORTED_MODELS.update(
         {
-            "DeepseekV4ForCausalLM": DeepseekV4ForCausalLM,
-            "Qwen3NextForCausalLM": Qwen3NextForCausalLM,
-            "Qwen3_5ForCausalLM": Qwen3_5ForCausalLM,
-            "Qwen3_5MoeForCausalLM": Qwen3_5MoeForCausalLM,
-            "Qwen3_5ForConditionalGeneration": Qwen3_5ForCausalLM,
-            "Qwen3_5MoeForConditionalGeneration": Qwen3_5MoeForCausalLM,
+            "DeepseekV4ForCausalLM": "atom.models.deepseek_v4:DeepseekV4ForCausalLM",
+            "Qwen3NextForCausalLM": "atom.models.qwen3_next:Qwen3NextForCausalLM",
+            "Qwen3_5ForCausalLM": "atom.models.qwen3_5:Qwen3_5ForCausalLM",
+            "Qwen3_5MoeForCausalLM": "atom.models.qwen3_5:Qwen3_5MoeForCausalLM",
+            "Qwen3_5ForConditionalGeneration": "atom.models.qwen3_5:Qwen3_5ForCausalLM",
+            "Qwen3_5MoeForConditionalGeneration": "atom.models.qwen3_5:Qwen3_5MoeForCausalLM",
             # ROCm/ATOM#1078: route Kimi-K2.x through ATOM's quant-aware model
             # path (KimiK25ForCausalLM -> DeepseekV2ForCausalLM). The standalone
             # engine already registers this in atom/model_engine/model_runner.py;
             # the SGLang plugin path was missing it, so launches fell back to
             # sglang's native model and failed weight loading on the excluded
             # (BF16) attention projections.
-            "KimiK25ForConditionalGeneration": KimiK25ForCausalLM,
-            "KimiK3ForConditionalGeneration": KimiK3ForCausalLM,
+            "KimiK25ForConditionalGeneration": "atom.models.kimi_k25:KimiK25ForCausalLM",
+            "KimiK3ForConditionalGeneration": "atom.models.kimi_k3:KimiK3ForCausalLM",
             # Qwen3.8-Flash-Next / Qwen4Exp — not Qwen3.5.
-            "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGeneration,
+            "Qwen4ExpForConditionalGeneration": "atom.models.qwen4_exp:Qwen4ExpForConditionalGeneration",
         }
     )
     _ATOM_SUPPORTED_DRAFT_MODELS = {
-        "LlamaForCausalLMEagle3": Eagle3LlamaModel,
+        "LlamaForCausalLMEagle3": "atom.models.eagle3_llama:Eagle3LlamaModel",
     }
     _ATOM_SUPPORTED_MODELS.update(_ATOM_SUPPORTED_DRAFT_MODELS)
 
@@ -105,21 +96,8 @@ def _register_custom_attention_to_sglang() -> None:
         register_attention_backend,
     )
 
-    from atom.plugin.sglang.attention_backend.deepseek_v4_backend import (
-        ATOMDeepseekV4BackendForSgl,
-    )
-    from atom.plugin.sglang.attention_backend.deepseek_v41_backend import (
-        ATOMDeepseekV41BackendForSgl,
-    )
     from atom.plugin.sglang.attention_backend.full_attention.full_attention_backend import (
         ATOMAttnBackendForSgl,
-    )
-    from atom.plugin.sglang.attention_backend.glm52_dsa_backend import (
-        ATOMGLM52DSABackendForSgl,
-        install_upstream_glm52_graph_metadata_adapter,
-    )
-    from atom.plugin.sglang.attention_backend.kimi_k3_backend import (
-        ATOMKimiK3BackendForSgl,
     )
     from atom.plugin.sglang.deepseek_v41_bridge import is_deepseek_v41_config
     from atom.plugin.sglang.kimi_k3_bridge import is_kimi_k3_config
@@ -137,6 +115,12 @@ def _register_custom_attention_to_sglang() -> None:
     sglang_aiter_backend.AiterAttnBackend = ATOMAttnBackendForSgl
 
     def create_glm52_backend(runner):
+        from atom.plugin.sglang.attention_backend.glm52_dsa_backend import (
+            ATOMGLM52DSABackendForSgl,
+            install_upstream_glm52_graph_metadata_adapter,
+        )
+
+        install_upstream_glm52_graph_metadata_adapter()
         is_draft_worker = bool(getattr(runner, "is_draft_worker", False))
         backend_cls = (
             ATOMAttnBackendForSgl if is_draft_worker else ATOMGLM52DSABackendForSgl
@@ -149,9 +133,17 @@ def _register_custom_attention_to_sglang() -> None:
         arches = getattr(hf_config, "architectures", None) or []
         # Before the V4 check: SGLang renames V4.1 to DeepseekV4ForCausalLM.
         if is_deepseek_v41_config(hf_config):
+            from atom.plugin.sglang.attention_backend.deepseek_v41_backend import (
+                ATOMDeepseekV41BackendForSgl,
+            )
+
             logger.info("Use ATOMDeepseekV41BackendForSgl (aiter backend choice)")
             return ATOMDeepseekV41BackendForSgl(runner)
         if any("DeepseekV4" in str(arch) for arch in arches):
+            from atom.plugin.sglang.attention_backend.deepseek_v4_backend import (
+                ATOMDeepseekV4BackendForSgl,
+            )
+
             logger.info(
                 "Use ATOMDeepseekV4BackendForSgl for DeepSeek-V4 through SGLang aiter backend choice"
             )
@@ -159,6 +151,10 @@ def _register_custom_attention_to_sglang() -> None:
         if is_glm52_dsa_config(hf_config):
             return create_glm52_backend(runner)
         if is_kimi_k3_config(hf_config):
+            from atom.plugin.sglang.attention_backend.kimi_k3_backend import (
+                ATOMKimiK3BackendForSgl,
+            )
+
             logger.info(
                 "Use ATOMKimiK3BackendForSgl for Kimi-K3 through SGLang aiter backend choice"
             )
@@ -168,11 +164,17 @@ def _register_custom_attention_to_sglang() -> None:
     @register_attention_backend("dsv4")
     def create_dsv4_backend(runner):
         if is_deepseek_v41_config(runner.model_config.hf_config):
+            from atom.plugin.sglang.attention_backend.deepseek_v41_backend import (
+                ATOMDeepseekV41BackendForSgl,
+            )
+
             logger.info("Create ATOMDeepseekV41BackendForSgl (dsv4 backend choice)")
             return ATOMDeepseekV41BackendForSgl(runner)
-        logger.info(
-            "Create ATOMDeepseekV4BackendForSgl through SGLang dsv4 backend choice"
+        from atom.plugin.sglang.attention_backend.deepseek_v4_backend import (
+            ATOMDeepseekV4BackendForSgl,
         )
+
+        logger.info("Create ATOMDeepseekV4BackendForSgl through SGLang dsv4 backend choice")
         return ATOMDeepseekV4BackendForSgl(runner)
 
     @register_attention_backend("dsa")
@@ -192,8 +194,6 @@ def _register_custom_attention_to_sglang() -> None:
         from sglang.srt.layers.attention.nsa_backend import NativeSparseAttnBackend
 
         return NativeSparseAttnBackend(runner)
-
-    install_upstream_glm52_graph_metadata_adapter()
 
 
 def _keep_atom_backend_for_qwen_qsa() -> None:
@@ -1238,14 +1238,15 @@ def register_ops_to_sglang(atom_config: Config) -> None:
     """
     Register custom ops to sglang, including attention
     """
-    from atom.plugin.sglang.eagle3_llama_bridge import (
-        patch_sglang_eagle3_runtime_compat,
-    )
-
     _register_custom_attention_to_sglang()
     _keep_atom_backend_for_qwen_qsa()
     _patch_sglang_dsv4_draft_backends()
-    patch_sglang_eagle3_runtime_compat()
+    if not str(getattr(atom_config.hf_config, "model_type", "")).startswith("qwen4_exp"):
+        from atom.plugin.sglang.eagle3_llama_bridge import (
+            patch_sglang_eagle3_runtime_compat,
+        )
+
+        patch_sglang_eagle3_runtime_compat()
     # Legacy SGLang: the argmax patch replaces EagleDraftWorker.draft_forward,
     # so install it before the spec-graph patch wraps draft_forward.
     _patch_sglang_eagle_v2_draft_argmax()

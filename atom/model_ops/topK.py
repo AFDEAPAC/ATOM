@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import inspect
 from functools import lru_cache
 
 import torch
@@ -266,6 +267,13 @@ def triton_topk_softmax_rows(
     return per_cu * cus
 
 
+@lru_cache
+def _aiter_topk_has_valid_rows() -> bool:
+    from aiter import topk_softmax
+
+    return "num_valid_rows" in inspect.signature(topk_softmax).parameters
+
+
 def rocm_aiter_topk_softmax_impl(
     gating_output: torch.Tensor,
     topk: int,
@@ -317,6 +325,9 @@ def rocm_aiter_topk_softmax_impl(
             renormalize=renormalize,
         )
     else:
+        row_kwargs = (
+            {"num_valid_rows": num_valid_rows} if _aiter_topk_has_valid_rows() else {}
+        )
         topk_softmax(
             topk_weights,
             topk_ids,
@@ -325,8 +336,14 @@ def rocm_aiter_topk_softmax_impl(
             renormalize,
             fused_shared_experts_for_kernel,
             fused_shared_experts_scoring_func,
-            num_valid_rows,
+            **row_kwargs,
         )
+        if num_valid_rows is not None and not _aiter_topk_has_valid_rows():
+            # Match AITER's newer contract: only routed columns are masked.
+            # Shared IDs are prefilled once and must survive graph replays.
+            padded = torch.arange(token, device=device)[:, None] >= num_valid_rows
+            topk_ids.masked_fill_(padded, -1)
+            topk_weights[:, :topk].masked_fill_(padded, 0)
     if num_fused_shared_experts > 0:
         return total_topk_weights, total_topk_ids
     return topk_weights, topk_ids

@@ -28,7 +28,12 @@ import triton
 import triton.language as tl
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.kernels.mqa_logits import qsa_flydsl_layout
+
+try:
+    from aiter.ops.flydsl.kernels.mqa_logits import qsa_flydsl_layout
+except ImportError:
+    qsa_flydsl_layout = None
+
 from aiter.ops.topk import top_k_per_row_prefill
 
 from atom.model_ops.qwen4_exp.ops.qsa_gfx1250 import (
@@ -1803,6 +1808,7 @@ def qsa_paged_mqa_logits(
         # and BF16 keys.
         if (
             allow_flydsl
+            and qsa_flydsl_layout is not None
             and key_fmt == _FMT_BF16
             and compressed_k_cache.shape[1] == qsa_flydsl_layout.PAGE_SIZE
         ):

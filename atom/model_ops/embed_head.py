@@ -5,7 +5,12 @@
 import torch
 import triton
 import triton.language as tl
-from aiter import topk_select
+
+try:
+    from aiter import topk_select
+except ImportError:
+    topk_select = None
+
 from aiter.dist.communication_op import tensor_model_parallel_all_gather
 from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
 from aiter.jit.utils.torch_guard import torch_compile_guard
@@ -357,7 +362,11 @@ class ParallelLMHead(VocabParallelEmbedding):
             # recorded, and a capture bakes the address the answer lands at.
             # `tie="low"` keeps the lowest-index pick promised above; `logits`
             # stays bf16, since the reduction widens as it reads.
-            topk_select(logits, 1, tie="low", output_idx=out.view(-1, 1))
+            if topk_select is None:
+                # torch.argmax also resolves ties to the lowest vocabulary ID.
+                out.copy_(torch.argmax(logits, dim=-1))
+            else:
+                topk_select(logits, 1, tie="low", output_idx=out.view(-1, 1))
             return out
         # Pack (val, idx) as fp32 — idx < 2^24 is exact — and all-gather only the
         # per-rank reductions ([N, 2]) instead of the full logits.

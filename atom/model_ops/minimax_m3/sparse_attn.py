@@ -20,7 +20,13 @@ import torch
 # which couples to vLLM internals. ATOM imports triton directly everywhere else.
 import triton
 import triton.language as tl
-from aiter.ops.attention import pa_fwd_asm_supports_arch
+
+try:
+    from aiter.ops.attention import pa_fwd_asm_supports_arch
+except ImportError:
+    def pa_fwd_asm_supports_arch():
+        return False
+
 
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
 from atom.model_ops.minimax_m3.index_buffers import IndexScoreBuffers

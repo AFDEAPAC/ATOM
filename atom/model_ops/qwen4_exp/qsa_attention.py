@@ -38,11 +38,25 @@ from types import SimpleNamespace
 
 import aiter
 import torch
-from aiter.ops.qsa import (
-    qsa_sparse_prefill,
-    qsa_sparse_prefill_supports_selection,
-    qsa_sparse_prefill_widths,
-)
+
+try:
+    from aiter.ops.qsa import (
+        qsa_sparse_prefill,
+        qsa_sparse_prefill_supports_selection,
+        qsa_sparse_prefill_widths,
+    )
+except ImportError:
+    # Use ATOM's native Triton sparse attention with older production AITER.
+    def qsa_sparse_prefill_widths():
+        return ()
+
+    def qsa_sparse_prefill_supports_selection(*args):
+        return False
+
+    def qsa_sparse_prefill(*args, **kwargs):
+        raise RuntimeError("This AITER does not provide FlyDSL QSA prefill")
+
+
 from aiter.rotary_embedding import get_rope
 from torch import nn
 

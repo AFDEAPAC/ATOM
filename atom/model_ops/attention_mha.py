@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 from functools import cache
+from typing import TYPE_CHECKING
 
 import aiter
 import torch
@@ -9,7 +10,6 @@ from aiter import fused_qk_norm_rope_cache_quant_shuffle
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.mha import _flash_attn_varlen_forward
 from aiter.ops.triton.fused_kv_cache import fused_qk_rope_reshape_and_cache
-from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon_supports_arch
 from aiter.ops.triton.unified_attention import unified_attention
 from torch import nn
 
@@ -20,6 +20,7 @@ from atom.model_ops.base_attention import (
     dense_decode_splits,
     flydsl_decode_seqs,
     gluon_decode_over_limit,
+    pa_decode_gluon_supports_arch,
     run_pa_decode,
     run_pa_fwd_asm,
 )
@@ -28,7 +29,8 @@ from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
 
-from .attention_mla import MLAModules
+if TYPE_CHECKING:
+    from .attention_mla import MLAModules
 
 
 @cache
@@ -68,7 +70,7 @@ class PagedAttentionImpl(nn.Module):
         attn_type=None,
         kv_sharing_target_layer_name: int | None = None,
         layer_num=0,
-        mla_modules: MLAModules | None = None,
+        mla_modules: "MLAModules | None" = None,
         sinks: nn.Parameter | None = None,
         rotary_emb: torch.nn.Module | None = None,
         q_norm: torch.nn.Module | None = None,
@@ -1291,7 +1293,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         attn_type=None,
         kv_sharing_target_layer_name: int | None = None,
         layer_num=0,
-        mla_modules: MLAModules | None = None,
+        mla_modules: "MLAModules | None" = None,
         sinks: nn.Parameter | None = None,
         rotary_emb: torch.nn.Module | None = None,
         q_norm: torch.nn.Module | None = None,
