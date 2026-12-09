@@ -9,6 +9,7 @@ import pytest
 # All ATOM_* env vars that could affect default-value tests
 _ATOM_ENV_VARS = [
     "ATOM_ENABLE_OTEL_TRACE",
+    "ATOM_DSV41_HIP_CSA",
     "ATOM_PREFILL_INITIAL_RAMP",
     "ATOM_TRACE_VERSION",
     "ATOM_DP_RANK",
@@ -94,6 +95,13 @@ def test_dp_sync_interval_env(monkeypatch, raw, expected):
     else:
         monkeypatch.setenv("ATOM_DP_SYNC_INTERVAL", raw)
     assert _get_envs().ATOM_DP_SYNC_INTERVAL == expected
+
+
+@pytest.mark.parametrize("value, expected", [(None, False), ("0", False), ("1", True)])
+def test_dsv41_hip_csa_opt_in(monkeypatch, value, expected):
+    if value is not None:
+        monkeypatch.setenv("ATOM_DSV41_HIP_CSA", value)
+    assert _get_envs().ATOM_DSV41_HIP_CSA is expected
 
 
 class TestEnvsDefaults:

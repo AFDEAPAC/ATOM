@@ -31,6 +31,10 @@ from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     sparse_attn_v41_paged_2src,
     sparse_attn_v41_paged_2src_bf16,
 )
+from atom.model_ops.attentions.deepseek_v41.hip_csa import (
+    hip_csa_kernel,
+    hip_csa_with_inverse_rope,
+)
 from atom.model_ops.attentions.deepseek_v41.packed_attention import (
     packed_decode,
     packed_prefill,
@@ -363,6 +367,13 @@ class Attention(nn.Module):
             and fused_attention_available(self.heads, self.head_dim)
         )
         self._fused_attention_support = None
+        self.hip_csa = (
+            envs.ATOM_DSV41_HIP_CSA
+            and not envs.ATOM_FORCE_ATTN_TRITON
+            and (self.heads, self.head_dim) == (16, 512)
+            and self.wo_a.runs_bf16
+            and hip_csa_kernel() is not None
+        )
         self.wo_b = RowParallelLinear(
             config.o_groups * self.o_rank,
             config.hidden_size,
@@ -459,17 +470,16 @@ class Attention(nn.Module):
     def _project_out(self, output, rope, positions):
         """Inverse RoPE fused into the MXFP8 group quant, then the grouped FP8
         `wo_a` GEMM and `wo_b`. Where `wo_a.runs_bf16` (no group32 FP8 GEMM),
-        the inverse RoPE runs in place in BF16 and `wo_a` is one bmm written
+        the inverse RoPE runs in place in BF16 unless HIP CSA already applied
+        it (`rope=None`). `wo_a` is one bmm written
         through a strided view straight into `wo_b`'s input. `positions` are
         the rows' positions, in the order of `output`'s leading dims.
         """
         rows = output.shape[:-2].numel()
         if self.wo_a.runs_bf16:
-            x = rope(
-                output.reshape(1, rows, self.heads, self.head_dim).contiguous(),
-                positions.flatten(),
-                inverse=True,
-            )
+            x = output.reshape(1, rows, self.heads, self.head_dim).contiguous()
+            if rope is not None:
+                x = rope(x, positions.flatten(), inverse=True)
             # The bmm writes through y's [groups, rows, o_rank] view, so y is
             # already wo_b's [rows, groups * o_rank] input: no transpose copy.
             w = self.wo_a.weight.view(self.groups, self.o_rank, -1)
@@ -512,6 +522,15 @@ class Attention(nn.Module):
             dtype=dtype,
         )
         return self.wo_b(y.view(*leading_shape, -1))
+
+    def _use_hip_csa(self, cache, rope):
+        return (
+            self.hip_csa
+            and not cache.packed
+            and not cache.kv_fp8
+            and rope.rope_dim == 64
+            and not torch.compiler.is_compiling()
+        )
 
     def _use_fused_attention(self, activation, cache, rope):
         """Whether this forward attends through `fused_sparse_attn_v41_paged_2src`:
@@ -659,10 +678,13 @@ class Attention(nn.Module):
             return self._project_quantized_out(
                 x_fp8, x_scale, query.shape[:-2], query.dtype
             )
-        output = self._attend(query, cache, step, queries, prepared)
+        hip_csa = self._use_hip_csa(cache, rope)
+        output = self._attend(
+            query, cache, step, queries, prepared, rope=rope if hip_csa else None
+        )
         return self._project_out(
             output.view_as(query),
-            rope,
+            None if hip_csa else rope,
             cache.rope_positions(step) if queries is None else queries.positions,
         )
 
@@ -753,7 +775,8 @@ class Attention(nn.Module):
 
         `fused=True` writes inverse-rotated MXFP8 into the caller's `out` and
         `out_scale` graph buffers and returns None. Otherwise return BF16
-        attention for `_project_out`.
+        attention for `_project_out`; a supplied `rope` on the BF16 path
+        selects HIP CSA and applies inverse RoPE here.
         """
         if fused:
             assert out is not None and out_scale is not None
@@ -798,6 +821,16 @@ class Attention(nn.Module):
         elif cache.kv_fp8:
             attend = sparse_attn_v41_paged_2src_bf16
             attending = flat_query
+        elif rope is not None:
+            attend = hip_csa_with_inverse_rope
+            attending = flat_query
+            kwargs = {
+                "rope": rope,
+                "decode": step.decode,
+                "positions": cache.rope_positions(step)
+                if queries is None
+                else queries.positions,
+            }
         else:
             attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
             attending = flat_query
