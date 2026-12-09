@@ -26,6 +26,7 @@ retrained into noise within a month.
 import ast
 import hashlib
 import pathlib
+import sys
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -479,6 +480,76 @@ def _undecorated(path, name, scope, class_name=None):
         compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), scope
     )
     return scope[name]
+
+
+def test_old_aiter_without_the_hip_csa_module_uses_standard_attention(monkeypatch):
+    monkeypatch.setitem(sys.modules, "aiter.ops.sparse_attn_v4_gfx942", None)
+    provider = _undecorated(
+        ROOT / "atom/model_ops/attentions/deepseek_v41/hip_csa.py",
+        "hip_csa_kernel",
+        {"logger": Mock(), "get_gfx_runtime": lambda: "gfx942"},
+    )
+    assert provider() is None
+
+
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize("enable", [False, True])
+def test_core_bf16_csa_uses_the_selected_rope_and_live_rows(decode, enable):
+    q = torch.ones(1, 3, 16, 512, dtype=torch.bfloat16)
+    flat_q = q.flatten(0, 1)
+    positions = torch.tensor([4, 9, 12])
+    indices = (object(),) * 4
+    kv = torch.ones(3, 1, 512, dtype=q.dtype)
+    rope, ring = object(), object()
+    queries = SimpleNamespace(positions=positions, indices=Mock(return_value=indices))
+    cache = SimpleNamespace(
+        packed=False,
+        kv_fp8=False,
+        main_view=Mock(),
+        write_window=Mock(),
+        ring_view=Mock(return_value=ring),
+    )
+    owner = SimpleNamespace(
+        spec=SimpleNamespace(layer_id=0, kv_owner=0),
+        attn_sink=None,
+        softmax_scale=0.5,
+    )
+    step = SimpleNamespace(requests=(1,), decode=decode)
+    hip, standard = Mock(return_value=flat_q), Mock(return_value=flat_q)
+    attend = _undecorated(
+        CORE,
+        "_attend",
+        {
+            "hip_csa_with_inverse_rope": hip,
+            "sparse_attn_v4_paged_2src": standard,
+        },
+        "Attention",
+    )
+    assert (
+        attend(
+            owner,
+            q,
+            cache,
+            step,
+            queries,
+            (False, None, kv, None),
+            rope=rope if enable else None,
+        )
+        is flat_q
+    )
+    selected, other = (hip, standard) if enable else (standard, hip)
+    assert selected.call_count == 1
+    other.assert_not_called()
+    if enable:
+        assert selected.call_args.kwargs == {
+            "rope": rope,
+            "positions": positions,
+            "decode": decode,
+        }
+    if decode:
+        assert selected.call_args.args[4] is ring
+    else:
+        assert selected.call_args.args[4].data_ptr() == kv.data_ptr()
 
 
 @pytest.mark.parametrize("failure", [None, ValueError, RuntimeError])
