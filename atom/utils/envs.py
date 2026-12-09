@@ -822,6 +822,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # periods and the noise floor under them are in the environment doc, and
     # end-to-end throughput is too coarse to see an effect that size.
     "ATOM_DSV41_SIDE_STREAMS": lambda: int(os.getenv("ATOM_DSV41_SIDE_STREAMS", "0")),
+    # Opt-in gfx942 BF16 two-source attention with fused inverse RoPE.
+    "ATOM_DSV41_HIP_CSA": lambda: _flag_env("ATOM_DSV41_HIP_CSA"),
     # Direct NVFP4 CSA / MXFP8 SWA attention; off retains the BF16 adapter.
     "ATOM_DSV41_A8W4_ATTN": lambda: os.getenv("ATOM_DSV41_A8W4_ATTN", "auto")
     .strip()

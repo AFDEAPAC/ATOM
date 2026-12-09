@@ -35,6 +35,7 @@ from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     sparse_attn_v41_paged_2src,
     sparse_attn_v41_paged_2src_bf16,
 )
+from atom.model_ops.attentions.deepseek_v41.hip_csa import hip_csa_with_inverse_rope
 from atom.model_ops.attentions.deepseek_v41.metadata import RequestSpan
 from atom.model_ops.attentions.deepseek_v41.packed_attention import (
     packed_decode,
@@ -551,6 +552,7 @@ def _attend_block(
     attn_out_scale=None,
     *,
     fused=False,
+    hip_csa=False,
 ):
     """Everything from the compressor fork to the attention rows, in place.
 
@@ -642,6 +644,16 @@ def _attend_block(
     elif cache.kv_fp8:
         attend = sparse_attn_v41_paged_2src_bf16
         attending = flat_query
+    elif hip_csa:
+        attend = hip_csa_with_inverse_rope
+        attending = flat_query
+        kwargs = {
+            "rope": rope,
+            "decode": step.decode,
+            "positions": cache.rope_positions(step)
+            if queries is None
+            else queries.positions,
+        }
     else:
         attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
         attending = flat_query
@@ -705,6 +717,7 @@ def _forward(
 ):
     """`Attention.forward` with its attention half inside a capture break."""
     fused = self._use_fused_attention(hidden, cache, rope)
+    hip_csa = not fused and self._use_hip_csa(cache, rope)
     scale_view_kwargs = {}
     if fused:
         leading_shape = (
@@ -719,6 +732,8 @@ def _forward(
         scale_view_kwargs["attn_out_scale"] = attn_out_scale.view(torch.uint8)
     else:
         attn_out = _attn_out_buffer(self, hidden)
+        if hip_csa:
+            scale_view_kwargs["hip_csa"] = True
     # The break weak-refs every argument through a stable-ABI op that refuses
     # float8_e8m0fnu ("Not yet supported ScalarType 44"), the MX scale the
     # fused MHC quant hands QKV. The scale crosses as a uint8 view of the same
@@ -745,7 +760,7 @@ def _forward(
         )
     return self._project_out(
         attn_out,
-        rope,
+        None if hip_csa else rope,
         cache.rope_positions(step) if queries is None else queries.positions,
     )
 
