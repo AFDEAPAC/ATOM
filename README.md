@@ -57,6 +57,7 @@
 | [GLM-4-MoE](https://huggingface.co/THUDM) | `Glm4MoeForCausalLM` | MoE | |
 | [GLM-5 / GLM-5.2](https://huggingface.co/zai-org/GLM-5.2-FP8) | `GlmMoeDsaForCausalLM` | MoE | MLA + DSA sparse attention, similar to DeepSeek V3.2; GLM-5.2 adds IndexShare. See [recipe](recipes/GLM-5.md) |
 | [GPT-OSS](https://huggingface.co/openai) | `GptOssForCausalLM` | MoE | Sliding window + attention sinks |
+| Amazon Ergo | `ErgoForCausalLM` | MoE | MXFP4 experts, sliding window + NoPE layers, fp32 gated residual |
 | [Kimi-K2](https://huggingface.co/moonshotai/Kimi-K2-Thinking) | via `--trust-remote-code` | MoE | See [recipe](recipes/Kimi-K2-Thinking.md) |
 | [MiMo V2/V2.5](https://huggingface.co/XiaomiMiMo) | `MiMoV2ForCausalLM` | MoE | Hybrid full + SWA attention, 3-layer MTP. See [recipe](recipes/MiMo-V2.md) |
 | [Muse Spark Open](https://huggingface.co/amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4) | `MuseSparkForConditionalGeneration` | MoE | Text-only; 816B/A42B, MXFP4 experts, SWA + NoPE full attention, gated attention. See [recipe](recipes/Muse-Spark-Open.md) |

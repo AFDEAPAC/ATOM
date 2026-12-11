@@ -777,10 +777,13 @@ _CONFIG_REGISTRY: dict[str, str] = {
 }
 
 
-# model_types that exist only as speculative-draft checkpoints. transformers
-# has no config class for them, so AutoConfig.from_pretrained raises; load them
-# as a bare PretrainedConfig instead (see get_hf_config).
-_PLAIN_CONFIG_MODEL_TYPES: frozenset[str] = frozenset({"k3_dspark"})
+# model_types that exist only as speculative-draft checkpoints, and Ergo's,
+# whose config class (ErgoConfig) is newer than the pinned transformers.
+# transformers has no config class for them, so AutoConfig.from_pretrained
+# raises; load them as a bare PretrainedConfig instead (see get_hf_config).
+# Ergo is kept plain also where a newer transformers has the class, so its
+# fields read the same everywhere.
+_PLAIN_CONFIG_MODEL_TYPES: frozenset[str] = frozenset({"k3_dspark", "ergo"})
 
 # a checkpoint architecture that is another's model under a new name: loaded
 # as that one (``get_hf_config``), so every table keyed by architecture holds
@@ -1012,9 +1015,10 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
     if model_type in _PLAIN_CONFIG_MODEL_TYPES:
         # Speculative-draft checkpoints ship their own model_type that
         # transformers has never heard of (and never will -- they are not
-        # standalone LMs). There is no schema to map onto, and nothing here
-        # needs one: the draft model reads plain attributes off the config.
-        # Keep every field verbatim as a bare PretrainedConfig.
+        # standalone LMs); Ergo's is newer than the pinned transformers. There
+        # is no schema to map onto, and nothing here needs one: the model reads
+        # plain attributes off the config. Keep every field verbatim as a bare
+        # PretrainedConfig.
         return PretrainedConfig.from_dict(config_dict)
 
     if model_type in _CONFIG_REGISTRY:

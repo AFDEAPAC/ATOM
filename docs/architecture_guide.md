@@ -55,6 +55,7 @@ LLMEngine (user-facing API)
 | `DeepseekV3ForCausalLM` | `atom.models.deepseek_v2.DeepseekV2ForCausalLM` |
 | `DeepseekV32ForCausalLM` | `atom.models.deepseek_v2.DeepseekV2ForCausalLM` |
 | `GptOssForCausalLM` | `atom.models.gpt_oss.GptOssForCausalLM` |
+| `ErgoForCausalLM` | `atom.models.ergo.ErgoForCausalLM` |
 | `Glm4MoeForCausalLM` | `atom.models.glm4_moe.Glm4MoeForCausalLM` |
 
 ## Request lifecycle

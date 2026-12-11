@@ -39,6 +39,7 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 | `DeepseekV3ForCausalLM` | `atom.models.deepseek_v2` | `DeepseekV2ForCausalLM` | Yes | Yes | MLA attention, LoRA-compressed QKV, FusedMoE with shared experts, FP4/FP8 fused kernels |
 | `DeepseekV32ForCausalLM` | `atom.models.deepseek_v2` | `DeepseekV2ForCausalLM` | Yes | Yes | Same as above with V3.2 index-based top-k routing |
 | `GptOssForCausalLM` | `atom.models.gpt_oss` | `GptOssForCausalLM` | Yes | No | GQA, RoPE, sliding window attention (every other layer), attention sinks, bias in QKV and MoE |
+| `ErgoForCausalLM` | `atom.models.ergo` | `ErgoForCausalLM` | Yes | No | Text-only Amazon Ergo, MXFP4 routed experts: GQA with QK norm, sliding-window RoPE layers + NoPE full layers every 4th, fp32 gated residual stream with post-norms, non-gated ReLU² experts with a per-expert output RMSNorm before the top-k sum (experts split whole across the TP group), shared expert. TP only |
 | `GlmMoeDsaForCausalLM` | `atom.models.deepseek_v2` | `GlmMoeDsaForCausalLM` | Yes | Yes | Reuses `DeepseekV2ForCausalLM` — GLM-5 is structurally similar to DeepSeek V3.2 |
 | `Glm4MoeForCausalLM` | `atom.models.glm4_moe` | `Glm4MoeForCausalLM` | Yes | No | GQA, partial RoPE (0.5 factor), QK norm, shared+routed experts, sigmoid scoring, grouped top-k |
 | `Glm5NextForConditionalGeneration` | `atom.models.glm5_next` | `Glm5NextForConditionalGeneration` | Yes | Yes | Text-only GLM-5.3-Flash: hybrid KDA + pooled sparse MLA, mHC, NoPE zero padding; PCP/DCP/MTP/TBO not yet supported |
@@ -434,6 +435,7 @@ Multi-Token Prediction (MTP) models serve as lightweight draft models for specul
 | `atom/models/deepseek_mtp.py` | DeepSeek MTP draft model: `DeepSeekMTP`, `DeepSeekMultiTokenPredictor`, `DeepSeekMultiTokenPredictorLayer`, `SharedHead` |
 | `atom/models/mixtral.py` | Mixtral model: `MixtralForCausalLM`, `MixtralModel`, `MixtralDecoderLayer`, `MixtralAttention`, `MixtralMoE` |
 | `atom/models/gpt_oss.py` | GPT-OSS model: `GptOssForCausalLM`, `GptOssModel`, `TransformerBlock`, `OAIAttention`, `MLPBlock` |
+| `atom/models/ergo.py` | Amazon Ergo model: `ErgoForCausalLM`, `ErgoModel`, `ErgoDecoderLayer`, `ErgoAttention`, `ErgoMoE`, `ErgoExperts`, `ErgoRouter`, `ErgoMLP`; `ergo_math.py` holds its checkpoint renames and AITER-free arithmetic |
 | `atom/models/muse_spark.py` | Muse Spark Open model: `MuseSparkForConditionalGeneration`, `MuseSparkTextModel`, `MuseSparkDecoderLayer`, `MuseSparkAttention`, `MuseSparkMoE`, `MuseSparkLMHead` |
 | `atom/models/glm4_moe.py` | GLM4-MoE model: `Glm4MoeForCausalLM`, `Glm4MoeModel`, `Glm4MoeDecoderLayer`, `Glm4MoeAttention`, `Glm4MoE`, `Glm4MoeMLP` |
 | `atom/models/qwen3_5.py` | Qwen3.5 model: `Qwen3_5ForConditionalGenerationTextOnly`, `Qwen3_5MoeForConditionalGenerationTextOnly`, `Qwen3_5Model`, `Qwen3_5MoeModel`, `Qwen3_5DecoderLayer`, `Qwen3_5RMSNorm`, `Qwen3_5Attention`, `Qwen3_5GatedDeltaNet`, `Qwen3_5SparseMoeBlock`, `Qwen3_5MLP` |
