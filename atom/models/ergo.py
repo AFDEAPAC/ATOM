@@ -264,8 +264,10 @@ class ErgoRouter(nn.Module):
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         logits = F.linear(x.float(), self.weight)
         rows = x.shape[0]
-        weights = torch.empty(rows, self.top_k, dtype=torch.float32, device=x.device)
-        ids = torch.empty(rows, self.top_k, dtype=torch.int32, device=x.device)
+        # rows topk_gating leaves alone (a graph bucket's pad rows) stay "no
+        # expert": -1 ids, which fused_moe and combine_routes skip
+        weights = torch.zeros(rows, self.top_k, dtype=torch.float32, device=x.device)
+        ids = torch.full((rows, self.top_k), -1, dtype=torch.int32, device=x.device)
         topk_gating(
             weights,
             ids,

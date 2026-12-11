@@ -303,6 +303,15 @@ def main() -> None:
         error = (total - want).abs().max().item()
         assert error < 1e-4, (chunk, error)
 
+    # rows topk_gating does not write (a graph bucket's pad rows) stay "no expert"
+    real_gating, ergo.topk_gating = ergo.topk_gating, lambda *args, **kwargs: None
+    try:
+        weights, ids = router(x)
+    finally:
+        ergo.topk_gating = real_gating
+    assert (ids == -1).all() and (weights == 0).all()
+    assert ids.dtype == torch.int32 and weights.dtype == torch.float32
+
     # a stack that is not the layout aiter takes is refused, not reinterpreted
     group.rank_in_group, group.world_size = 0, ranks
     experts = ergo.ErgoExperts(cfg)
