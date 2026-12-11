@@ -19,8 +19,6 @@ from atom.models.ergo_math import (
     ErgoRotaryEmbedding,
     check_supported,
     combine_routes,
-    expert_stack_is_k_major,
-    experts_to_aiter_layout,
     is_dense_layer,
     is_global_layer,
     local_experts,
@@ -126,6 +124,36 @@ EXPECTED_NAMES = {
     "norm.weight": "model.norm.weight",
     "output.weight": "lm_head.weight",
     "tok_embeddings.weight": "model.embed_tokens.weight",
+}
+
+# the safetensors headers of the checkpoint (layer N; layers 0, 1 and 3 are alike
+# but for the dense MLP of 0): name -> (dtype, shape)
+HEADERS = {
+    "layers.N.attention.k_norm.weight": ("F32", (128,)),
+    "layers.N.attention.q_norm.weight": ("F32", (128,)),
+    "layers.N.attention.wo.weight": ("BF16", (8192, 8192)),
+    "layers.N.attention.wqkv.weight": ("BF16", (10240, 8192)),
+    "layers.N.attention_norm.weight": ("F32", (8192,)),
+    "layers.N.feed_forward.down.weight": ("BF16", (8192, 32768)),
+    "layers.N.feed_forward.down_proj": ("U8", (256, 8192, 2048)),
+    "layers.N.feed_forward.down_proj_scale": ("U8", (256, 8192, 128)),
+    "layers.N.feed_forward.expert_output_norm.scale": ("F32", (256, 8192)),
+    "layers.N.feed_forward.gate_kernel": ("BF16", (8192, 256)),
+    "layers.N.feed_forward.router_bias": ("F32", (256,)),
+    "layers.N.feed_forward.shared_down_proj": ("BF16", (8192, 8192)),
+    "layers.N.feed_forward.shared_expert_output_norm.scale": ("F32", (8192,)),
+    "layers.N.feed_forward.shared_up_proj": ("BF16", (8192, 8192)),
+    "layers.N.feed_forward.up.weight": ("BF16", (32768, 8192)),
+    "layers.N.feed_forward.up_proj": ("U8", (256, 4096, 4096)),
+    "layers.N.feed_forward.up_proj_scale": ("U8", (256, 4096, 256)),
+    "layers.N.ffn_norm.weight": ("F32", (8192,)),
+    "layers.N.post_attention_norm.weight": ("F32", (8192,)),
+    "layers.N.post_attention_residual.scale": ("F32", (8192,)),
+    "layers.N.post_ffn_norm.weight": ("F32", (8192,)),
+    "layers.N.post_ffn_residual.scale": ("F32", (8192,)),
+    "norm.weight": ("F32", (8192,)),
+    "output.weight": ("BF16", (262144, 8192)),
+    "tok_embeddings.weight": ("F32", (262144, 8192)),
 }
 
 
@@ -353,42 +381,45 @@ def test_combine_routes_sums_over_ranks_and_ignores_foreign_rows():
     assert torch.count_nonzero(nothing[0]) == 0
 
 
-# ── MXFP4 expert layout ─────────────────────────────────────────────────────
+# ── checkpoint headers ──────────────────────────────────────────────────────
 
 
-def test_expert_stack_layouts():
-    n, k = 4096, 8192  # up_proj: its packed payload is square
-    assert expert_stack_is_k_major((n, k // 2), (n, k // 32), n, k) is False
-    assert expert_stack_is_k_major((k // 2, n), (k // 32, n), n, k) is True
-    n, k = 8192, 4096  # down_proj
-    assert expert_stack_is_k_major((n, k // 2), (n, k // 32), n, k) is False
-    assert expert_stack_is_k_major((k // 2, n), (k // 32, n), n, k) is True
-    for payload, scale in (
-        ((k, n // 2), (k // 32, n)),  # packed along n
-        ((n, k // 2), (k // 32, n)),  # payload and scale disagree
-        ((n, k // 4), (n, k // 32)),
-    ):
-        with pytest.raises(ValueError):
-            expert_stack_is_k_major(payload, scale, n, k)
+def expected_headers(cfg):
+    """What the config says each checkpoint tensor is: (dtype, shape)."""
+    h, i, e = cfg.hidden_size, cfg.moe_intermediate_size, cfg.num_experts
+    s, d, hd = cfg.shared_intermediate_size, cfg.first_dense_intermediate_size, 128
+    q, kv = cfg.num_attention_heads * hd, cfg.num_key_value_heads * hd
+    f, b, u = "F32", "BF16", "U8"
+    return {
+        "layers.N.attention.k_norm.weight": (f, (hd,)),
+        "layers.N.attention.q_norm.weight": (f, (hd,)),
+        "layers.N.attention.wo.weight": (b, (h, q)),
+        "layers.N.attention.wqkv.weight": (b, (q + 2 * kv, h)),
+        "layers.N.attention_norm.weight": (f, (h,)),
+        "layers.N.feed_forward.down.weight": (b, (h, d)),
+        "layers.N.feed_forward.up.weight": (b, (d, h)),
+        # [experts, n, k/2] packed E2M1 and [experts, n, k/32] e8m0 scales
+        "layers.N.feed_forward.down_proj": (u, (e, h, i // 2)),
+        "layers.N.feed_forward.down_proj_scale": (u, (e, h, i // 32)),
+        "layers.N.feed_forward.up_proj": (u, (e, i, h // 2)),
+        "layers.N.feed_forward.up_proj_scale": (u, (e, i, h // 32)),
+        "layers.N.feed_forward.expert_output_norm.scale": (f, (e, h)),
+        "layers.N.feed_forward.gate_kernel": (b, (h, e)),  # (hidden, experts)
+        "layers.N.feed_forward.router_bias": (f, (e,)),
+        "layers.N.feed_forward.shared_down_proj": (b, (s, h)),  # (in, out)
+        "layers.N.feed_forward.shared_expert_output_norm.scale": (f, (h,)),
+        "layers.N.feed_forward.shared_up_proj": (b, (h, s)),  # (in, out)
+        "layers.N.ffn_norm.weight": (f, (h,)),
+        "layers.N.post_attention_norm.weight": (f, (h,)),
+        "layers.N.post_attention_residual.scale": (f, (h,)),
+        "layers.N.post_ffn_norm.weight": (f, (h,)),
+        "layers.N.post_ffn_residual.scale": (f, (h,)),
+        "norm.weight": (f, (h,)),
+        "output.weight": (b, (cfg.vocab_size, h)),
+        "tok_embeddings.weight": (f, (cfg.vocab_size, h)),
+    }
 
 
-@pytest.mark.parametrize("n,k", [(64, 128), (128, 64)])
-def test_either_storage_gives_aiters_layout(n, k):
-    torch.manual_seed(6)
-    experts = 3
-    payload = torch.randint(0, 256, (experts, n, k // 2), dtype=torch.uint8)
-    scale = torch.randint(100, 140, (experts, n, k // 32), dtype=torch.uint8)
-
-    same = experts_to_aiter_layout(payload, scale, n, k, k_major=False)
-    k_major = experts_to_aiter_layout(
-        payload.transpose(1, 2).contiguous(),
-        scale.transpose(1, 2).contiguous(),
-        n,
-        k,
-        k_major=True,
-    )
-    for got in (same, k_major):
-        assert got[0].shape == (experts, n, k // 2) and got[0].is_contiguous()
-        assert got[1].shape == (experts, n, k // 32) and got[1].is_contiguous()
-        torch.testing.assert_close(got[0], payload)
-        torch.testing.assert_close(got[1], scale)
+def test_checkpoint_headers_are_what_the_config_says():
+    assert HEADERS == expected_headers(config())
+    assert HEADERS.keys() == CHECKPOINT_PATTERNS.keys()

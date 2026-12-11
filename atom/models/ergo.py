@@ -22,6 +22,7 @@ apart from the others here:
   interleaved RoPE.
 """
 
+import contextlib
 import functools
 
 import torch
@@ -52,8 +53,6 @@ from atom.models.ergo_math import (
     ErgoRotaryEmbedding,
     check_supported,
     combine_routes,
-    expert_stack_is_k_major,
-    experts_to_aiter_layout,
     is_dense_layer,
     is_global_layer,
     local_experts,
@@ -71,6 +70,16 @@ from atom.utils.region_graph import token_graph
 # Tokens whose routes one expert call holds: a route is a row of its own, so a
 # long prefill's rows (and the float32 norm of them) are bounded by this.
 ROUTED_TOKENS_PER_CALL = 4096
+
+
+@contextlib.contextmanager
+def _default_dtype(dtype: torch.dtype):
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        yield
+    finally:
+        torch.set_default_dtype(default)
 
 
 class ErgoRMSNorm(nn.Module):
@@ -276,10 +285,9 @@ class ErgoExperts(nn.Module):
     aiter's ``fused_moe`` (``Relu2``, ``per_1x32``, FP4 weights, gfx950).
 
     A rank holds experts [first, first + local) whole. The checkpoint stores a
-    layer's experts as one stack per tensor; the loaders keep a rank's slice as
-    the checkpoint's bytes and ``process_weights_after_loading`` puts them in
-    aiter's layout, once both the payload and its scale have been seen (the
-    scale's shape says which way the stack is stored).
+    layer's experts as one uint8 stack per tensor, already in aiter's layout
+    ([experts, n, k/2] packed E2M1, [experts, n, k/32] e8m0 scales); the loaders
+    take a rank's slice of it and ``process_weights_after_loading`` shuffles.
     """
 
     def __init__(self, config):
@@ -318,42 +326,33 @@ class ErgoExperts(nn.Module):
         mask = torch.zeros(self.num_experts, dtype=torch.int32)
         mask[self.first : self.first + self.local] = 1
         self.register_buffer("expert_mask", mask, persistent=False)
-        self._stored_shapes: dict[str, tuple[int, ...]] = {}
 
     def _load_stack(self, name: str, param: nn.Parameter, loaded: torch.Tensor) -> None:
-        if loaded.shape[0] != self.num_experts:
+        want = (self.num_experts, *param.shape[1:])
+        if tuple(loaded.shape) != want or loaded.element_size() != 1:
             raise ValueError(
-                f"{name}: {tuple(loaded.shape)} is not a stack of {self.num_experts} experts"
+                f"{name}: expected a byte stack of {want}, got "
+                f"{tuple(loaded.shape)} {loaded.dtype}"
             )
-        self._stored_shapes[name] = tuple(loaded.shape[1:])
         mine = loaded.narrow(0, self.first, self.local)
         param.data.view(torch.uint8).view(self.local, -1).copy_(
             mine.view(torch.uint8).reshape(self.local, -1)
         )
 
     def process_weights_after_loading(self) -> None:
-        for name, (n, k) in self.shapes.items():
-            weight, scale = getattr(self, name), getattr(self, f"{name}_scale")
-            k_major = expert_stack_is_k_major(
-                self._stored_shapes.get(name, (n, k // 2)),
-                self._stored_shapes.get(f"{name}_scale", (n, k // MXFP4_BLOCK)),
-                n,
-                k,
-            )
-            payload, scales = experts_to_aiter_layout(
-                weight.data.view(torch.uint8), scale.data, n, k, k_major
-            )
-            weight.data = payload.view(dtypes.fp4x2)
+        for name in self.shapes:
+            weight = getattr(self, name)
             weight.data = moe_shuffle_weight(
                 weight, experts_cnt=self.local, is_guinterleave=False, gate_up=False
             )
             weight.is_shuffled = True
+            scale = getattr(self, f"{name}_scale")
             setattr(
                 self,
                 f"{name}_scale",
                 atom_parameter(
                     moe_shuffle_scale(
-                        scales.reshape(-1, scales.shape[-1]),
+                        scale.data.reshape(-1, scale.shape[-1]),
                         self.local,
                         is_guinterleave=False,
                         gate_up=False,
@@ -500,9 +499,12 @@ class ErgoModel(nn.Module):
         if get_pp_group().world_size > 1:
             raise NotImplementedError("Ergo does not support pipeline parallelism")
         self.branch_dtype = torch.get_default_dtype()
-        self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size, config.hidden_size
-        )
+        # The checkpoint's table and the reference's are float32 (1 GiB a rank
+        # at TP8, twice a bf16 one); the lookup keeps it, as the stream is.
+        with _default_dtype(torch.float32):
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size, config.hidden_size
+            )
         rotary = ErgoRotaryEmbedding(
             config.head_dim, atom_config.max_model_len, config.rope_theta
         )

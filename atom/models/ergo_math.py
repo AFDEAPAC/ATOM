@@ -192,37 +192,3 @@ def combine_routes(
     normed = (normed * norm_scale[ids]).to(dtype)
     weights = weights.to(dtype).float() * valid
     return (normed.float() * weights[..., None]).sum(1).to(dtype)
-
-
-def expert_stack_is_k_major(
-    payload_shape: tuple[int, ...], scale_shape: tuple[int, ...], n: int, k: int
-) -> bool:
-    """Whether a checkpoint's MXFP4 expert stack is stored [k, n] (the layout of
-    transformers' bf16 ``up_proj`` [experts, in, out]) rather than [n, k], from
-    the shapes after the expert axis. The scale decides: the packed payload of
-    the up projection is square. Raises on any other layout."""
-    if payload_shape == (n, k // 2) and scale_shape == (n, k // MXFP4_BLOCK):
-        return False
-    if payload_shape == (k // 2, n) and scale_shape == (k // MXFP4_BLOCK, n):
-        return True
-    raise ValueError(
-        f"MXFP4 expert stack of payload {payload_shape} and scale {scale_shape}: "
-        f"expected [n, k/2] / [n, k/32] or [k/2, n] / [k/32, n] for n={n}, k={k} "
-        "(packed along k, one e8m0 scale per 32 of k)"
-    )
-
-
-def experts_to_aiter_layout(
-    payload: torch.Tensor, scale: torch.Tensor, n: int, k: int, k_major: bool
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """A stack's payload bytes [experts, ...] and e8m0 scales [experts, ...] as
-    aiter's ``fused_moe`` takes them before its shuffle: [experts, n, k/2] and
-    [experts, n, k/32]. ``k_major`` from `expert_stack_is_k_major`."""
-    experts = payload.shape[0]
-    if k_major:
-        payload = payload.reshape(experts, k // 2, n).transpose(1, 2)
-        scale = scale.reshape(experts, k // MXFP4_BLOCK, n).transpose(1, 2)
-    else:
-        payload = payload.reshape(experts, n, k // 2)
-        scale = scale.reshape(experts, n, k // MXFP4_BLOCK)
-    return payload.contiguous(), scale.contiguous()

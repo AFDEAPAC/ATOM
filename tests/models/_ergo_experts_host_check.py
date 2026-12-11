@@ -7,9 +7,13 @@ in a subprocess (it installs stand-ins for AITER in ``sys.modules``).
 The REAL ``ErgoRouter``, ``ErgoExperts`` (its loaders and
 ``process_weights_after_loading``) and ``ErgoMoE.routed_forward`` over a small
 layer split across two TP ranks, against transformers' ``ErgoExperts`` with its
-eager loop on the same MXFP4 weights dequantized. The checkpoint's expert
-stacks are fed both ways round ([n, k/2] and the [k/2, n] of transformers'
-``[experts, in, out]``).
+eager loop on the same MXFP4 weights dequantized, the stacks fed as the
+checkpoint stores them ([experts, n, k/2] and [experts, n, k/32] bytes).
+
+Then the loaders again at the checkpoint's real sizes and dtypes (the
+safetensors headers), on the meta device: every tensor of a MoE layer is fed to
+the module that takes it, and its parameter must come out the shape and dtype
+the model computes with.
 
 AITER's ``fused_moe`` and shuffles are stand-ins: the shuffles are the identity
 and ``fused_moe`` dequantizes the weights it is handed and runs each row on its
@@ -172,6 +176,82 @@ def reference_moe(cfg, x, gate_kernel, bias, up, down, norm_scale):
     return (normed.view(n, top_k, -1) * weights.unsqueeze(-1)).sum(1), ids
 
 
+def check_checkpoint_sizes(ergo, group) -> None:
+    """The loaders at the real model's sizes, TP8 rank 5, on the meta device
+    (nothing is allocated), fed the safetensors headers' tensors of layer N."""
+    cfg = SimpleNamespace(
+        num_experts=256,
+        hidden_size=8192,
+        moe_intermediate_size=4096,
+        rms_norm_eps=1e-12,
+        num_experts_per_tok=8,
+        moe_routed_scaling_factor=8**0.5,
+    )
+    group.rank_in_group, group.world_size = 5, 8
+    bf16, f32, u8 = torch.bfloat16, torch.float32, torch.uint8
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(bf16)  # the dtype the engine builds the model in
+    try:
+        with torch.device("meta"):
+            experts, router = ergo.ErgoExperts(cfg), ergo.ErgoRouter(cfg)
+            header = {
+                "up_proj": (256, 4096, 4096),
+                "up_proj_scale": (256, 4096, 256),
+                "down_proj": (256, 8192, 2048),
+                "down_proj_scale": (256, 8192, 128),
+            }
+            for name, shape in header.items():
+                param = getattr(experts, name)
+                param.weight_loader(param, torch.empty(shape, dtype=u8))
+            experts.output_norm_scale.data.copy_(torch.empty(256, 8192, dtype=f32))
+            router.weight.weight_loader(  # stored (hidden, experts)
+                router.weight, torch.empty(8192, 256, dtype=bf16)
+            )
+            router.e_score_correction_bias.data.copy_(torch.empty(256, dtype=f32))
+            experts.process_weights_after_loading()
+            # this rank's 32 experts, in aiter's layout
+            assert experts.up_proj.shape == (32, 4096, 4096)
+            assert experts.down_proj.shape == (32, 8192, 2048)
+            assert experts.up_proj_scale.shape == (32 * 4096, 256)
+            assert experts.down_proj_scale.shape == (32 * 8192, 128)
+            assert experts.up_proj_scale.dtype == u8
+            assert experts.output_norm_scale.dtype == f32
+            assert router.weight.shape == (256, 8192) and router.weight.dtype == f32
+            assert router.e_score_correction_bias.dtype == f32
+
+            # wqkv [10240, 8192] is one [q | k | v] tensor
+            loads = []
+
+            class Probe(ergo.ErgoQKVParallelLinear):
+                def __init__(self):
+                    self.total_num_heads, self.total_num_kv_heads = 64, 8
+                    self.head_size = 128
+
+            def record(self, param, loaded, shard_id=None):
+                loads.append((shard_id, tuple(loaded.shape)))
+
+            ergo.ErgoQKVParallelLinear.__mro__[1].weight_loader = record
+            Probe().weight_loader(None, torch.empty(10240, 8192, dtype=bf16))
+            assert loads == [
+                ("q", (8192, 8192)),
+                ("k", (1024, 8192)),
+                ("v", (1024, 8192)),
+            ], loads
+
+            # the shared expert's (in, out) tensors reach the linear as (out, in)
+            seen = []
+            linear = SimpleNamespace(
+                weight=SimpleNamespace(
+                    weight_loader=lambda p, w: seen.append(w.stride())
+                )
+            )
+            ergo._transposed(linear)
+            linear.weight.weight_loader(None, torch.empty(8192, 8192, dtype=bf16))
+            assert seen == [(1, 8192)], seen  # a transposed view of the stored one
+    finally:
+        torch.set_default_dtype(previous)
+
+
 def main() -> None:
     group = install_stand_ins()
     from atom.models import ergo
@@ -198,55 +278,45 @@ def main() -> None:
     assert set(ids.flatten().tolist()) == set(range(experts_n)), "every expert is used"
 
     ergo.pass_scheduled_tokens_gpu = lambda rows: None
-    for k_major in (False, True):
-        for chunk in (4096, 4):  # the whole batch, and in pieces of 4 tokens
-            ergo.ROUTED_TOKENS_PER_CALL = chunk
-            total = 0
-            for rank in range(ranks):
-                group.rank_in_group, group.world_size = rank, ranks
-                experts, router = ergo.ErgoExperts(cfg), ergo.ErgoRouter(cfg)
-                stacks = {
-                    "up_proj": (up_payload, torch.float4_e2m1fn_x2),
-                    "up_proj_scale": (up_scale, torch.float8_e8m0fnu),
-                    "down_proj": (down_payload, torch.float4_e2m1fn_x2),
-                    "down_proj_scale": (down_scale, torch.float8_e8m0fnu),
-                }
-                for name, (stack, dtype) in stacks.items():
-                    stored = stack.transpose(1, 2).contiguous() if k_major else stack
-                    param = getattr(experts, name)
-                    param.weight_loader(param, stored.view(dtype))
-                experts.output_norm_scale.data.copy_(norm_scale)
-                router.weight.weight_loader(router.weight, gate_kernel)
-                router.e_score_correction_bias.data.copy_(bias)
-                experts.process_weights_after_loading()
-                assert experts.up_proj.is_shuffled and experts.down_proj.is_shuffled
-                layer = SimpleNamespace(gate=router, experts=experts)
-                total = total + ergo.ErgoMoE.routed_forward(layer, x)
-            error = (total - want).abs().max().item()
-            assert error < 1e-4, (k_major, chunk, error)
+    for chunk in (4096, 4):  # the whole batch, and in pieces of 4 tokens
+        ergo.ROUTED_TOKENS_PER_CALL = chunk
+        total = 0
+        for rank in range(ranks):
+            group.rank_in_group, group.world_size = rank, ranks
+            experts, router = ergo.ErgoExperts(cfg), ergo.ErgoRouter(cfg)
+            stacks = {
+                "up_proj": up_payload,
+                "up_proj_scale": up_scale,
+                "down_proj": down_payload,
+                "down_proj_scale": down_scale,
+            }
+            for name, stack in stacks.items():
+                param = getattr(experts, name)
+                param.weight_loader(param, stack)  # uint8, as safetensors gives
+            experts.output_norm_scale.data.copy_(norm_scale)
+            router.weight.weight_loader(router.weight, gate_kernel)
+            router.e_score_correction_bias.data.copy_(bias)
+            experts.process_weights_after_loading()
+            assert experts.up_proj.is_shuffled and experts.down_proj.is_shuffled
+            layer = SimpleNamespace(gate=router, experts=experts)
+            total = total + ergo.ErgoMoE.routed_forward(layer, x)
+        error = (total - want).abs().max().item()
+        assert error < 1e-4, (chunk, error)
 
-    # the checkpoint's fused wqkv is split q | k | v before each is sharded
-    loads = []
+    # a stack that is not the layout aiter takes is refused, not reinterpreted
+    group.rank_in_group, group.world_size = 0, ranks
+    experts = ergo.ErgoExperts(cfg)
+    for bad in (
+        up_payload.transpose(1, 2).contiguous(),  # [experts, k/2, n]
+        up_payload.to(torch.int32),  # not bytes
+    ):
+        try:
+            experts.up_proj.weight_loader(experts.up_proj, bad)
+        except ValueError:
+            continue
+        raise AssertionError("a stack of the wrong layout was taken")
 
-    class Probe(ergo.ErgoQKVParallelLinear):
-        def __init__(self):
-            self.total_num_heads, self.total_num_kv_heads, self.head_size = 4, 2, 8
-
-    def record(self, param, loaded, shard_id=None):
-        loads.append((shard_id, tuple(loaded.shape)))
-
-    ergo.ErgoQKVParallelLinear.__mro__[1].weight_loader = record
-    Probe().weight_loader(None, torch.zeros(8 * (4 + 2 + 2), 16))
-    assert loads == [("q", (32, 16)), ("k", (16, 16)), ("v", (16, 16))], loads
-
-    # the shared expert's (in, out) tensors reach the linear's loader as (out, in)
-    seen = []
-    linear = SimpleNamespace(
-        weight=SimpleNamespace(weight_loader=lambda p, w: seen.append(tuple(w.shape)))
-    )
-    ergo._transposed(linear)
-    linear.weight.weight_loader(None, torch.zeros(6, 10))
-    assert seen == [(10, 6)], seen
+    check_checkpoint_sizes(ergo, group)
     print("ok")
 
 
