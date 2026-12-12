@@ -186,7 +186,7 @@ def combine_routes(
     the routes' dtype: each normed route rounded to it, the sum in float32.
     """
     dtype = routes.dtype
-    routes = torch.where(valid[..., None], routes, torch.zeros((), dtype=dtype))
+    routes = routes.masked_fill(~valid[..., None], 0)
     ids = expert_ids.long().clamp(0, norm_scale.shape[0] - 1)
     normed = F.rms_norm(routes.float(), (routes.shape[-1],), None, eps)
     normed = (normed * norm_scale[ids]).to(dtype)
