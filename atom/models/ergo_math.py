@@ -181,14 +181,20 @@ def combine_routes(
 
     routes [n, k, hidden] (the expert MLPs' outputs); valid [n, k] bool, the
     routes whose expert this rank ran (an invalid route contributes nothing,
-    whatever its row holds); expert_ids [n, k] global ids; norm_scale
-    [experts, hidden] float32; weights [n, k] float32. Returns [n, hidden] in
-    the routes' dtype: each normed route rounded to it, the sum in float32.
+    whatever its row or its weight holds, NaN included: the router leaves the
+    weights of a padding row unwritten); expert_ids [n, k] global ids;
+    norm_scale [experts, hidden] float32; weights [n, k] float32. Returns
+    [n, hidden] in the routes' dtype: each normed route rounded to it, the sum
+    in float32.
+
+    Pure elementwise and reductions, no host tensor: it runs in the compiled
+    region (``ErgoMoE.forward``), where Inductor fuses it into a kernel or two,
+    not in the routed custom op.
     """
     dtype = routes.dtype
     routes = routes.masked_fill(~valid[..., None], 0)
     ids = expert_ids.long().clamp(0, norm_scale.shape[0] - 1)
     normed = F.rms_norm(routes.float(), (routes.shape[-1],), None, eps)
     normed = (normed * norm_scale[ids]).to(dtype)
-    weights = weights.to(dtype).float() * valid
+    weights = weights.to(dtype).float().masked_fill(~valid, 0)
     return (normed.float() * weights[..., None]).sum(1).to(dtype)

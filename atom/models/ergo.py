@@ -265,8 +265,10 @@ class ErgoRouter(nn.Module):
         logits = F.linear(x.float(), self.weight)
         rows = x.shape[0]
         # rows topk_gating leaves alone (a graph bucket's pad rows) stay "no
-        # expert": -1 ids, which fused_moe and combine_routes skip
-        weights = torch.zeros(rows, self.top_k, dtype=torch.float32, device=x.device)
+        # expert": -1 ids, which fused_moe and combine_routes skip. Their
+        # weights are left unwritten: combine_routes drops a route with no
+        # expert whatever its weight holds.
+        weights = torch.empty(rows, self.top_k, dtype=torch.float32, device=x.device)
         ids = torch.full((rows, self.top_k), -1, dtype=torch.int32, device=x.device)
         topk_gating(
             weights,
@@ -328,6 +330,17 @@ class ErgoExperts(nn.Module):
         mask = torch.zeros(self.num_experts, dtype=torch.int32)
         mask[self.first : self.first + self.local] = 1
         self.register_buffer("expert_mask", mask, persistent=False)
+        # fused_moe's per-row weight of a call's routes: one each, a view of this
+        # instead of a fill kernel every call
+        self.register_buffer(
+            "route_ones",
+            torch.ones(
+                ROUTED_TOKENS_PER_CALL * config.num_experts_per_tok,
+                1,
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
 
     def _load_stack(self, name: str, param: nn.Parameter, loaded: torch.Tensor) -> None:
         want = (self.num_experts, *param.shape[1:])
@@ -362,19 +375,22 @@ class ErgoExperts(nn.Module):
                 ),
             )
 
-    def forward(
-        self, x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor
-    ) -> torch.Tensor:
-        """x [n, hidden]; weights, ids [n, top_k]. This rank's experts' share
-        of the layer's routed output [n, hidden], not yet summed over ranks."""
+    def route_outputs(self, x: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        """x [n, hidden]; ids [n, top_k]. Each route's own expert output
+        [n, top_k, hidden], raw: the rows of the routes whose expert is not this
+        rank's hold whatever the kernel left."""
         n, top_k = ids.shape
+        count = n * top_k
+        ones = self.route_ones[:count]
+        if ones.shape[0] != count:  # more tokens than one call's bound
+            ones = torch.ones(count, 1, dtype=torch.float32, device=x.device)
         # one row a route, routed to its expert alone: aiter returns each
-        # route's own output, which the norm below needs before any sum
-        routes = fused_moe(
+        # route's own output, which the norm in `combine` needs before any sum
+        return fused_moe(
             x.repeat_interleave(top_k, dim=0),
             self.up_proj,
             self.down_proj,
-            torch.ones(n * top_k, 1, dtype=torch.float32, device=x.device),
+            ones,
             ids.reshape(-1, 1),
             expert_mask=self.expert_mask,
             activation=ActivationType.Relu2,
@@ -382,13 +398,30 @@ class ErgoExperts(nn.Module):
             w1_scale=self.up_proj_scale,
             w2_scale=self.down_proj_scale,
         ).reshape(n, top_k, self.hidden)
+
+    def combine(
+        self, routes: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor
+    ) -> torch.Tensor:
+        """This rank's experts' share of the layer's routed output [n, hidden],
+        not yet summed over ranks, from `route_outputs`' routes and the
+        router's weights and ids. Elementwise and reductions only: the compiled
+        region runs it (see `combine_routes`)."""
         mine = (ids >= self.first) & (ids < self.first + self.local)
         return combine_routes(
             routes, mine, ids, self.output_norm_scale, weights, self.eps
         )
 
+    def forward(
+        self, x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor
+    ) -> torch.Tensor:
+        """x [n, hidden]; weights, ids [n, top_k]. This rank's experts' share
+        of the layer's routed output [n, hidden], not yet summed over ranks."""
+        return self.combine(self.route_outputs(x, ids), weights, ids)
 
-def ergo_routed_forward(hidden_states: torch.Tensor, layer_name: str) -> torch.Tensor:
+
+def ergo_routed_forward(
+    hidden_states: torch.Tensor, layer_name: str, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     layer = get_current_atom_config().compilation_config.static_forward_context[
         layer_name
     ]
@@ -396,9 +429,14 @@ def ergo_routed_forward(hidden_states: torch.Tensor, layer_name: str) -> torch.T
 
 
 def ergo_routed_forward_fake(
-    hidden_states: torch.Tensor, layer_name: str
-) -> torch.Tensor:
-    return torch.empty_like(hidden_states)
+    hidden_states: torch.Tensor, layer_name: str, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows, hidden = hidden_states.shape
+    return (
+        hidden_states.new_empty(rows, top_k, hidden),
+        hidden_states.new_empty(rows, top_k, dtype=torch.float32),
+        hidden_states.new_empty(rows, top_k, dtype=torch.int32),
+    )
 
 
 ergo_routed_op = direct_register_custom_op(
@@ -418,6 +456,7 @@ class ErgoMoE(nn.Module):
         config = atom_config.hf_config
         self.layer_name = prefix
         self.tp_size = get_tensor_model_parallel_world_size()
+        self.top_k = config.num_experts_per_tok
         self.gate = ErgoRouter(config)
         self.experts = ErgoExperts(config)
         self.shared_experts = ErgoMLP(
@@ -432,17 +471,26 @@ class ErgoMoE(nn.Module):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
 
-    def routed_forward(self, x: torch.Tensor) -> torch.Tensor:
-        """This rank's experts' share of the routed output, for the custom op."""
+    def routed_forward(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """What the custom op runs: the router and the experts' MLPs, the parts
+        that call kernels outside torch. Returns each route's raw output
+        [n, top_k, hidden] with the router's weights and ids [n, top_k], which
+        `forward` combines in the compiled region."""
         weights, ids = self.gate(x)
-        out = torch.empty_like(x)
-        for start in range(0, x.shape[0], ROUTED_TOKENS_PER_CALL):
+        n = x.shape[0]
+        if n <= ROUTED_TOKENS_PER_CALL:
+            return self.experts.route_outputs(x, ids), weights, ids
+        routes = x.new_empty(n, self.top_k, x.shape[1])
+        for start in range(0, n, ROUTED_TOKENS_PER_CALL):
             rows = slice(start, start + ROUTED_TOKENS_PER_CALL)
-            out[rows] = self.experts(x[rows], weights[rows], ids[rows])
-        return out
+            routes[rows] = self.experts.route_outputs(x[rows], ids[rows])
+        return routes, weights, ids
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        routed = ergo_routed_op(x, self.layer_name)
+        routes, weights, ids = ergo_routed_op(x, self.layer_name, self.top_k)
+        routed = self.experts.combine(routes, weights, ids)
         if self.tp_size > 1:
             routed = tensor_model_parallel_all_reduce(routed)
         return routed + self.shared_experts(x)

@@ -381,6 +381,45 @@ def test_combine_routes_sums_over_ranks_and_ignores_foreign_rows():
     assert torch.count_nonzero(nothing[0]) == 0
 
 
+def legacy_combine_routes(routes, valid, expert_ids, norm_scale, weights, eps):
+    """``combine_routes`` as it was inside the routed custom op, op for op."""
+    dtype = routes.dtype
+    routes = routes.masked_fill(~valid[..., None], 0)
+    ids = expert_ids.long().clamp(0, norm_scale.shape[0] - 1)
+    normed = F.rms_norm(routes.float(), (routes.shape[-1],), None, eps)
+    normed = (normed * norm_scale[ids]).to(dtype)
+    weights = weights.to(dtype).float() * valid
+    return (normed.float() * weights[..., None]).sum(1).to(dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("seed", range(5))
+def test_combine_routes_equals_the_one_in_the_custom_op(dtype, seed):
+    """Random routes: foreign ones (an expert of another rank), padding rows (id
+    -1) and unwritten (NaN) weights of rows with no expert. The values are the
+    old ones where the weights are finite; where the old code multiplied a NaN
+    weight by False and gave NaN, the new gives 0."""
+    torch.manual_seed(seed)
+    n, top_k, experts, hidden = 9, 4, 8, 32
+    routes = torch.randn(n, top_k, hidden).to(dtype)
+    norm_scale = torch.rand(experts, hidden) + 0.5
+    ids = torch.stack([torch.randperm(experts)[:top_k] for _ in range(n)])
+    ids[-2:] = -1  # padding rows
+    first, local = 2, 3  # this rank's experts: 2, 3, 4
+    mine = (ids >= first) & (ids < first + local)
+    weights = torch.rand(n, top_k)
+    routes = routes.masked_fill(~mine[..., None], float("nan"))  # kernel leftovers
+    want = legacy_combine_routes(routes, mine, ids, norm_scale, weights, 1e-12)
+    got = combine_routes(routes, mine, ids, norm_scale, weights, 1e-12)
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    assert torch.isfinite(got).all() and torch.count_nonzero(got[-2:]) == 0
+
+    unwritten = weights.clone()
+    unwritten[-2:] = float("nan")
+    got = combine_routes(routes, mine, ids, norm_scale, unwritten, 1e-12)
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
 # ── checkpoint headers ──────────────────────────────────────────────────────
 
 

@@ -176,6 +176,45 @@ def reference_moe(cfg, x, gate_kernel, bias, up, down, norm_scale):
     return (normed.view(n, top_k, -1) * weights.unsqueeze(-1)).sum(1), ids
 
 
+def legacy_routed_forward(ergo, layer, x):
+    """``ErgoMoE.routed_forward`` before the combine moved out of the custom op,
+    written out as it was: the router, then per chunk the experts' MLPs and the
+    route combine, all in the op (a mask by multiply, ``torch.zeros`` weights)."""
+    from atom.models.ergo_math import combine_routes
+
+    experts = layer.experts
+    weights, ids = layer.gate(x)
+    weights = torch.nan_to_num(weights)  # the old router zero-filled
+    out = torch.empty_like(x)
+    for start in range(0, x.shape[0], ergo.ROUTED_TOKENS_PER_CALL):
+        rows = slice(start, start + ergo.ROUTED_TOKENS_PER_CALL)
+        n, top_k = ids[rows].shape
+        routes = ergo.fused_moe(
+            x[rows].repeat_interleave(top_k, dim=0),
+            experts.up_proj,
+            experts.down_proj,
+            torch.ones(n * top_k, 1, dtype=torch.float32, device=x.device),
+            ids[rows].reshape(-1, 1),
+            expert_mask=experts.expert_mask,
+            activation=ergo.ActivationType.Relu2,
+            quant_type=ergo.QuantType.per_1x32,
+            w1_scale=experts.up_proj_scale,
+            w2_scale=experts.down_proj_scale,
+        ).reshape(n, top_k, experts.hidden)
+        mine = (ids[rows] >= experts.first) & (
+            ids[rows] < experts.first + experts.local
+        )
+        out[rows] = combine_routes(
+            routes,
+            mine,
+            ids[rows],
+            experts.output_norm_scale,
+            weights[rows],
+            experts.eps,
+        )
+    return out
+
+
 def check_checkpoint_sizes(ergo, group) -> None:
     """The loaders at the real model's sizes, TP8 rank 5, on the meta device
     (nothing is allocated), fed the safetensors headers' tensors of layer N."""
@@ -298,8 +337,16 @@ def main() -> None:
             router.e_score_correction_bias.data.copy_(bias)
             experts.process_weights_after_loading()
             assert experts.up_proj.is_shuffled and experts.down_proj.is_shuffled
-            layer = SimpleNamespace(gate=router, experts=experts)
-            total = total + ergo.ErgoMoE.routed_forward(layer, x)
+            layer = SimpleNamespace(gate=router, experts=experts, top_k=top_k)
+            # what the custom op returns, and what the compiled region does
+            # with it, against the combine the op used to hold
+            routes, weights, ids = ergo.ErgoMoE.routed_forward(layer, x)
+            assert routes.shape == (x.shape[0], top_k, hidden)
+            assert ids.dtype == torch.int32 and weights.dtype == torch.float32
+            share = experts.combine(routes, weights, ids)
+            old = legacy_routed_forward(ergo, layer, x)
+            torch.testing.assert_close(share, old, rtol=1e-6, atol=1e-6)
+            total = total + share
         error = (total - want).abs().max().item()
         assert error < 1e-4, (chunk, error)
 
@@ -309,8 +356,57 @@ def main() -> None:
         weights, ids = router(x)
     finally:
         ergo.topk_gating = real_gating
-    assert (ids == -1).all() and (weights == 0).all()
+    assert (ids == -1).all()  # the weights of such rows are unwritten
     assert ids.dtype == torch.int32 and weights.dtype == torch.float32
+
+    # pad rows (topk_gating leaves them alone: ids -1, weights whatever memory
+    # held, NaN here) contribute nothing, and the rows before them are as
+    # without the padding
+    group.rank_in_group, group.world_size = 0, ranks
+    experts, router = ergo.ErgoExperts(cfg), ergo.ErgoRouter(cfg)
+    for name, stack in {
+        "up_proj": up_payload,
+        "up_proj_scale": up_scale,
+        "down_proj": down_payload,
+        "down_proj_scale": down_scale,
+    }.items():
+        param = getattr(experts, name)
+        param.weight_loader(param, stack)
+    experts.output_norm_scale.data.copy_(norm_scale)
+    router.weight.weight_loader(router.weight, gate_kernel)
+    router.e_score_correction_bias.data.copy_(bias)
+    experts.process_weights_after_loading()
+    layer = SimpleNamespace(gate=router, experts=experts, top_k=top_k)
+    valid_rows = 7
+    full_routes, full_weights, full_ids = ergo.ErgoMoE.routed_forward(layer, x)
+    full = experts.combine(full_routes, full_weights, full_ids)
+    real_gating = ergo.topk_gating
+
+    def gate_valid_rows_only(weights, ids, logits, *args, **kwargs):
+        real_gating(weights[:valid_rows], ids[:valid_rows], logits[:valid_rows], *args)
+        weights[valid_rows:] = float("nan")
+
+    ergo.topk_gating = gate_valid_rows_only
+    try:
+        routes, weights, ids = ergo.ErgoMoE.routed_forward(layer, x)
+    finally:
+        ergo.topk_gating = real_gating
+    assert (ids[valid_rows:] == -1).all()
+    padded = experts.combine(routes, weights, ids)
+    assert torch.isfinite(padded).all()
+    assert torch.count_nonzero(padded[valid_rows:]) == 0
+    torch.testing.assert_close(padded[:valid_rows], full[:valid_rows])
+
+    # the custom op: one schema returning the routes, the weights and the ids,
+    # its fake implementation of the same shapes and dtypes
+    schema = torch.ops.aiter.ergo_routed_forward.default._schema
+    assert len(schema.returns) == 3, schema
+    fake = ergo.ergo_routed_forward_fake(x.to(torch.bfloat16), "layer", top_k)
+    assert [(t.shape, t.dtype) for t in fake] == [
+        (torch.Size([11, top_k, hidden]), torch.bfloat16),
+        (torch.Size([11, top_k]), torch.float32),
+        (torch.Size([11, top_k]), torch.int32),
+    ]
 
     # a stack that is not the layout aiter takes is refused, not reinterpreted
     group.rank_in_group, group.world_size = 0, ranks
