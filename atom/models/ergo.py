@@ -24,6 +24,8 @@ apart from the others here:
 
 import contextlib
 import functools
+import json
+import os
 
 import torch
 import torch.nn.functional as F
@@ -294,13 +296,27 @@ class ErgoExperts(nn.Module):
     take a rank's slice of it and ``process_weights_after_loading`` shuffles.
     """
 
-    def __init__(self, config):
+    def __init__(self, config, prefix: str = ""):
         super().__init__()
         tp = get_tp_group()
         self.num_experts = config.num_experts
         self.first, self.local = local_experts(
             self.num_experts, tp.rank_in_group, tp.world_size
         )
+        # Topic 054: an optional per-layer expert placement (ERGO_EXPERT_PLACEMENT, a JSON file
+        # {layer prefix: [[rank 0's experts], ...]}). Each rank holds its experts in ascending
+        # global id order: CK's moe_sorting maps a global id to its local slot by a prefix sum
+        # of the mask. Without the file the experts stay contiguous, as before.
+        mine = list(range(self.first, self.first + self.local))
+        path = os.environ.get("ERGO_EXPERT_PLACEMENT")
+        if path:
+            with open(path) as fh:
+                table = json.load(fh)
+            if prefix in table:
+                mine = sorted(int(e) for e in table[prefix][tp.rank_in_group])
+                if len(mine) != self.local or len(set(mine)) != self.local:
+                    raise ValueError(f"{prefix}: placement needs {self.local} distinct experts a rank")
+        self.mine_ids = mine
         self.hidden = config.hidden_size
         self.inter = config.moe_intermediate_size
         self.eps = config.rms_norm_eps
@@ -328,8 +344,9 @@ class ErgoExperts(nn.Module):
             torch.ones(self.num_experts, self.hidden, dtype=torch.float32)
         )
         mask = torch.zeros(self.num_experts, dtype=torch.int32)
-        mask[self.first : self.first + self.local] = 1
+        mask[self.mine_ids] = 1
         self.register_buffer("expert_mask", mask, persistent=False)
+        self.register_buffer("is_mine", mask.bool(), persistent=False)
         # fused_moe's per-row weight of a call's routes: one each, a view of this
         # instead of a fill kernel every call
         self.register_buffer(
@@ -349,7 +366,7 @@ class ErgoExperts(nn.Module):
                 f"{name}: expected a byte stack of {want}, got "
                 f"{tuple(loaded.shape)} {loaded.dtype}"
             )
-        mine = loaded.narrow(0, self.first, self.local)
+        mine = loaded.index_select(0, torch.tensor(self.mine_ids, dtype=torch.long, device=loaded.device))
         param.data.view(torch.uint8).view(self.local, -1).copy_(
             mine.view(torch.uint8).reshape(self.local, -1)
         )
@@ -406,7 +423,7 @@ class ErgoExperts(nn.Module):
         not yet summed over ranks, from `route_outputs`' routes and the
         router's weights and ids. Elementwise and reductions only: the compiled
         region runs it (see `combine_routes`)."""
-        mine = (ids >= self.first) & (ids < self.first + self.local)
+        mine = self.is_mine[ids.clamp_min(0).long()] & (ids >= 0)
         return combine_routes(
             routes, mine, ids, self.output_norm_scale, weights, self.eps
         )
@@ -458,7 +475,7 @@ class ErgoMoE(nn.Module):
         self.tp_size = get_tensor_model_parallel_world_size()
         self.top_k = config.num_experts_per_tok
         self.gate = ErgoRouter(config)
-        self.experts = ErgoExperts(config)
+        self.experts = ErgoExperts(config, prefix)
         self.shared_experts = ErgoMLP(
             config,
             config.shared_intermediate_size,
@@ -470,6 +487,16 @@ class ErgoMoE(nn.Module):
         if prefix in static_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_context[prefix] = self
+        # Topic 044 measurement only: routed tokens per expert, counted on the GPU
+        # with no sync; rank 0 writes them when the trigger file names a new tag.
+        self._count_on = os.environ.get("ERGO_EXPERT_COUNT_TRIGGER") is not None
+        if self._count_on:
+            self.register_buffer(
+                "_expert_counts",
+                torch.zeros(config.num_experts, dtype=torch.float32),
+                persistent=False,
+            )
+            self._count_tag = None
 
     def routed_forward(
         self, x: torch.Tensor
@@ -479,6 +506,8 @@ class ErgoMoE(nn.Module):
         [n, top_k, hidden] with the router's weights and ids [n, top_k], which
         `forward` combines in the compiled region."""
         weights, ids = self.gate(x)
+        if self._count_on:
+            self._count(ids)
         n = x.shape[0]
         if n <= ROUTED_TOKENS_PER_CALL:
             return self.experts.route_outputs(x, ids), weights, ids
@@ -487,6 +516,29 @@ class ErgoMoE(nn.Module):
             rows = slice(start, start + ROUTED_TOKENS_PER_CALL)
             routes[rows] = self.experts.route_outputs(x[rows], ids[rows])
         return routes, weights, ids
+
+    def _count(self, ids: torch.Tensor) -> None:
+        flat = ids.reshape(-1)
+        self._expert_counts.scatter_add_(
+            0, flat.long().clamp_min(0), (flat >= 0).to(torch.float32)
+        )
+        trigger = os.environ["ERGO_EXPERT_COUNT_TRIGGER"]
+        try:
+            with open(trigger) as fh:
+                tag = fh.read().strip()
+        except OSError:
+            return
+        if not tag or tag == self._count_tag:
+            return
+        self._count_tag = tag
+        if get_tp_group().rank_in_group == 0:
+            line = json.dumps(
+                {"tag": tag, "layer": self.layer_name,
+                 "counts": [int(c) for c in self._expert_counts.tolist()]}
+            )
+            with open(trigger + ".jsonl", "a") as fh:
+                fh.write(line + chr(10))
+        self._expert_counts.zero_()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         routes, weights, ids = ergo_routed_op(x, self.layer_name, self.top_k)
