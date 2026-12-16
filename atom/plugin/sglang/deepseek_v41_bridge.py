@@ -82,6 +82,7 @@ DSpark under the overlap schedule (SGLang 0.5.22 ``event_loop_overlap``):
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import time
 from contextlib import contextmanager
@@ -287,6 +288,15 @@ def refuse_fp8_kv_without_backend(atom_config: Any) -> None:
     if atom_config.kv_cache_dtype != "fp8" or fp8_kv_attention_served(atom_config):
         return
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+    if os.environ.get("ATOM_SGL_V41_FP8_KV_GFX942") == "1" and arch.startswith("gfx942"):
+        # sga059 fix5: serve the FP8 pool on gfx942 through the same BF16-query-over-MXFP8-planes
+        # attention (PR 3760 + PR 4143 HIP split-KV) that native ATOM's engine takes there.
+        logger.warning(
+            "ATOM_SGL_V41_FP8_KV_GFX942=1: serving FP8 KV on %s with the BF16-query attention "
+            "(not validated through this frontend by upstream)",
+            arch.split(":", 1)[0],
+        )
+        return
     raise ValueError(
         "FP8 KV needs aiter's MXFP8 sparse attention, which this device "
         f"({arch.split(':', 1)[0]}) lacks; the BF16-query attention it would "
