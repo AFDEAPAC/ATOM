@@ -19,11 +19,15 @@ from functools import cache
 import torch
 
 from atom.model_ops import hip_gfx942
+from atom.utils import envs
 
 logger = logging.getLogger(__name__)
 
 _SRC = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "fp8_sparse_attention_gfx942.hip"
+)
+_SRC_SPLITQK = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "fp8_sparse_attention_gfx942_splitqk.hip"
 )
 _D = 512
 _MAX_HEADS = 16
@@ -62,7 +66,11 @@ _BLOCK = 256
 @cache
 def _kernel():
     try:
-        return hip_gfx942.load(_SRC, (_SPLIT,))
+        # sga059 fix6: ATOM_DSV41_FP8_KV_HIP_SPLITQK=1 builds the split-QK copy (same kernel name, arguments and output layout)
+        src = _SRC_SPLITQK if envs.ATOM_DSV41_FP8_KV_HIP_SPLITQK else _SRC
+        if envs.ATOM_DSV41_FP8_KV_HIP_SPLITQK:
+            logger.warning("sga059 fix6: building the split-QK gfx942 FP8-KV attention kernel (ATOM_DSV41_FP8_KV_HIP_SPLITQK=1)")
+        return hip_gfx942.load(src, (_SPLIT,))
     except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
         # hipcc's own message is in its stderr, which `CalledProcessError`
         # does not print.

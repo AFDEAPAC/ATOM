@@ -913,6 +913,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gfx942 FP8-KV split-KV attention (decode) on the HIP kernel (fp8 MFMA
     # QK^T, fp8_sparse_attention_gfx942.py) from 6 tokens a call; 0 keeps Triton.
     "ATOM_DSV41_FP8_KV_HIP": lambda: os.getenv("ATOM_DSV41_FP8_KV_HIP", "1") == "1",
+    # sga059 fix6: split-QK variant of that kernel (fp8_sparse_attention_gfx942_splitqk.hip: one query tile a CTA, the two waves of a pair
+    # share the QK^T groups, 2 waves/SIMD); needs an even split count, which the policy then picks. Off by default.
+    "ATOM_DSV41_FP8_KV_HIP_SPLITQK": lambda: os.getenv("ATOM_DSV41_FP8_KV_HIP_SPLITQK", "0") == "1",
     # Direct NVFP4 CSA / MXFP8 SWA attention; off retains the BF16 adapter.
     "ATOM_DSV41_A8W4_ATTN": lambda: os.getenv("ATOM_DSV41_A8W4_ATTN", "auto")
     .strip()

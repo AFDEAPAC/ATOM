@@ -37,10 +37,17 @@ _HIP_MIN_TOKENS = 6
 # Split counts of the HIP kernel: about 160 (token, split) pairs, two per CTA.
 _HIP_SPLITS = (20, 10, 5, 3, 2)
 _HIP_PAIRS = 160
+# sga059 fix6 (split-QK kernel, 2 CTAs a CU): even counts only, about 320 (token, split) pairs
+_HIP_SPLITS_SPLITQK = (10, 8, 4, 2)
+_HIP_PAIRS_SPLITQK = 320
 
 
 def _hip_num_splits(tokens, avg_keys):
     cap = max(1, int(avg_keys // 32))
+    if envs.ATOM_DSV41_FP8_KV_HIP_SPLITQK:
+        return next(
+            (s for s in _HIP_SPLITS_SPLITQK if tokens * s <= _HIP_PAIRS_SPLITQK and s <= cap), 1
+        )
     return next((s for s in _HIP_SPLITS if tokens * s <= _HIP_PAIRS and s <= cap), 1)
 
 
@@ -282,6 +289,8 @@ def sparse_attn_v41_paged_2src_fp8kv(
         num_splits = (
             hip_splits if use_hip else _csa_num_splits(tokens, head_blocks, avg_keys)
         )
+    if use_hip and envs.ATOM_DSV41_FP8_KV_HIP_SPLITQK and num_splits % 2:
+        num_splits += 1  # the split-QK kernel pairs the two splits of one token
     split = num_splits > 1
     if split:
         part_acc = torch.empty(
