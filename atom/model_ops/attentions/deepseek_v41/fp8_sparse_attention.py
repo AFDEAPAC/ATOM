@@ -40,11 +40,16 @@ _HIP_PAIRS = 160
 # sga059 fix6 (split-QK kernel, 2 CTAs a CU): even counts only, about 320 (token, split) pairs
 _HIP_SPLITS_SPLITQK = (10, 8, 4, 2)
 _HIP_PAIRS_SPLITQK = 320
+# sga059 fix7: with the split-QK kernel the HIP path also serves 1-5 query tokens (decode at c1-c5) for the compressed layers
+# (at least this many keys a token), with 10 splits: 6-48% faster than the Triton path in the C-069 microbenchmark
+_HIP_SPLITQK_MIN_KEYS = 160
 
 
 def _hip_num_splits(tokens, avg_keys):
     cap = max(1, int(avg_keys // 32))
     if envs.ATOM_DSV41_FP8_KV_HIP_SPLITQK:
+        if tokens < _HIP_MIN_TOKENS and avg_keys >= _HIP_SPLITQK_MIN_KEYS:
+            return _HIP_SPLITS_SPLITQK[0]
         return next(
             (s for s in _HIP_SPLITS_SPLITQK if tokens * s <= _HIP_PAIRS_SPLITQK and s <= cap), 1
         )
@@ -210,6 +215,18 @@ def warm_up_hip(device):
         _hip.warm_up(device)
 
 
+def _hip_min_tokens(query, kv_indices_prefix, kv_indices_extend):
+    """Fewest query tokens a call for the HIP kernel: `_HIP_MIN_TOKENS`, or 1 for the split-QK kernel on a compressed layer."""
+    tokens = query.shape[0]
+    if (
+        envs.ATOM_DSV41_FP8_KV_HIP_SPLITQK
+        and tokens
+        and kv_indices_prefix.numel() + kv_indices_extend.numel() >= _HIP_SPLITQK_MIN_KEYS * tokens
+    ):
+        return 1
+    return _HIP_MIN_TOKENS
+
+
 def hip_applies(
     query,
     pool,
@@ -225,7 +242,7 @@ def hip_applies(
     lists = (kv_indices_prefix, kv_indptr_prefix, kv_indices_extend, kv_indptr_extend)
     return (
         envs.ATOM_DSV41_FP8_KV_HIP
-        and query.shape[0] >= _HIP_MIN_TOKENS
+        and query.shape[0] >= _hip_min_tokens(query, kv_indices_prefix, kv_indices_extend)
         and all(t.dtype == torch.int32 and t.is_contiguous() for t in lists)
         and _is_gfx942()
         and _hip.applies(
