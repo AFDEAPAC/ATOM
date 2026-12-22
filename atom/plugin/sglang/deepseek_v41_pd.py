@@ -35,6 +35,13 @@ from pathlib import Path
 logger = logging.getLogger("atom")
 
 PD_VERIFY_ENV = "ATOM_V41_PD_VERIFY_DIR"
+# ATOM_V41_PD_VERIFY_MODE: "sync" (default): the prefill side hashes its regions before the send,
+# after a device sync. "late": no sync before the send; the prefill side records the request's page
+# ids and slot at the send and hashes after the transfer completed (a send that raced the forward
+# then shows as a mismatch); the decode side hashes on receipt; pairs are compared offline.
+PD_VERIFY_MODE_ENV = "ATOM_V41_PD_VERIFY_MODE"
+# JSON lines, one per prefill request: tokens and the time from the last chunk's send to success.
+PD_TRANSFER_LOG_ENV = "ATOM_V41_PD_TRANSFER_LOG"
 # Alignment filler the cache reports beside the data; nothing reads it.
 _PADDING = ("page.padding", "state.padding")
 
@@ -241,10 +248,10 @@ def install_v41_pd_patch() -> None:
     # Both modules imported the name already.
     prefill.setup_state_kv_args = setup
     decode.setup_state_kv_args = setup
-    install_verify_hooks()
+    install_prefill_hooks()
 
 
-# --- Byte verification (diagnostic) ---
+# --- Byte verification (diagnostic) and transfer timing ---
 
 
 def _hash_rows(tensor, rows):
@@ -279,7 +286,41 @@ def verify_enabled() -> bool:
     return bool(root) and os.path.exists(os.path.join(root, "ENABLE"))
 
 
+def verify_mode() -> str:
+    mode = os.environ.get(PD_VERIFY_MODE_ENV, "sync")
+    if mode not in ("sync", "late"):
+        raise ValueError(f"{PD_VERIFY_MODE_ENV} must be sync or late, got {mode!r}")
+    return mode
+
+
+def write_record(root, role, room, rank, tokens, pages, slot, records, **extra) -> dict:
+    """One request's hashes on one side of one rank, as ``<room>.tp<rank>.<role>.json``."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    result = {
+        "bootstrap_room": int(room),
+        "rank": int(rank),
+        "role": role,
+        "prompt_tokens": int(tokens),
+        "pages": [int(x) for x in pages],
+        "slot": int(slot),
+        "records": records,
+        **extra,
+    }
+    destination = root / f"{int(room)}.tp{int(rank)}.{role}.json"
+    temporary = destination.with_suffix(".tmp")
+    temporary.write_text(json.dumps(result, indent=1) + "\n")
+    temporary.replace(destination)
+    return result
+
+
 def verify_request(scheduler, req, role):
+    """Hash this request's regions and write them (see ``write_record``).
+
+    sync mode, prefill side: before the send, after a device sync. Decode side,
+    either mode: after the transfer completed and before the first decode (the
+    sync waits for the destination writes). In sync mode the decode side also
+    compares with the prefill side's file at once."""
     import torch
     from sglang.srt.disaggregation.checksum import (
         is_health_check_req,
@@ -290,39 +331,36 @@ def verify_request(scheduler, req, role):
 
     if is_health_check_req(req) or _is_fake_transfer(req):
         return
+    mode = verify_mode()
     pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
     pages = page_indices_for_request(scheduler, req, len(req.origin_input_ids))
-    # Wait for all source computation / destination writes before reading. The
-    # decode hook runs after the transfer completed and before the first decode.
     torch.cuda.synchronize()
     records = region_records(pool, pages, req.kv.req_pool_idx)
     rank = get_parallel().tp_rank
-    root = Path(os.environ[PD_VERIFY_ENV])
-    root.mkdir(parents=True, exist_ok=True)
-    stem = f"{int(req.bootstrap_room)}.tp{rank}"
-    result = {
-        "bootstrap_room": int(req.bootstrap_room),
-        "rank": rank,
-        "role": role,
-        "prompt_tokens": len(req.origin_input_ids),
-        "pages": pages.cpu().tolist(),
-        "slot": int(req.kv.req_pool_idx),
-        "records": records,
-    }
-    if role == "decode":
-        recorded = root / f"{stem}.prefill.json"
+    root = os.environ[PD_VERIFY_ENV]
+    extra = {}
+    if role == "decode" and mode == "sync":
+        recorded = Path(root) / f"{int(req.bootstrap_room)}.tp{rank}.prefill.json"
         if not recorded.exists():
             return  # the prefill side did not check this request
         expected = json.loads(recorded.read_text())
-        result["mismatches"] = [
+        extra["mismatches"] = [
             k for k in records if records[k] != expected["records"].get(k)
         ]
-        result["matched"] = records == expected["records"]
-    destination = root / f"{stem}.{role}.json"
-    temporary = destination.with_suffix(".tmp")
-    temporary.write_text(json.dumps(result, indent=1) + "\n")
-    temporary.replace(destination)
-    if role == "decode":
+        extra["matched"] = records == expected["records"]
+    result = write_record(
+        root,
+        role,
+        req.bootstrap_room,
+        rank,
+        len(req.origin_input_ids),
+        pages.cpu().tolist(),
+        req.kv.req_pool_idx,
+        records,
+        mode=mode,
+        **extra,
+    )
+    if role == "decode" and mode == "sync":
         if not result["matched"]:
             # Reported, not raised: the run goes on and the files name the regions.
             logger.error(
@@ -341,37 +379,133 @@ def verify_request(scheduler, req, role):
             )
 
 
-def install_verify_hooks() -> None:
-    if not os.environ.get(PD_VERIFY_ENV):
+# prefill side: per request id, what the late check and the transfer log need
+_LATE = {}
+_SENT = {}
+
+
+def note_send(scheduler, req, now) -> None:
+    """At the last chunk's send. Late mode: remember the pages and slot (device
+    index ops queued behind the forward, no sync, the send is not delayed)."""
+    from sglang.srt.disaggregation.checksum import (
+        is_health_check_req,
+        page_indices_for_request,
+    )
+    from sglang.srt.disaggregation.utils import _is_fake_transfer
+
+    if is_health_check_req(req) or _is_fake_transfer(req):
         return
+    tokens = len(req.origin_input_ids)
+    if os.environ.get(PD_TRANSFER_LOG_ENV):
+        _SENT[req.rid] = (now, tokens, int(req.bootstrap_room))
+    if verify_enabled() and verify_mode() == "late":
+        pages = page_indices_for_request(scheduler, req, tokens)
+        _LATE[req.rid] = (
+            int(req.bootstrap_room),
+            tokens,
+            pages,
+            int(req.kv.req_pool_idx),
+        )
+
+
+def flush_done(scheduler, done_reqs, now) -> None:
+    """After the inflight queue returned the requests whose transfer finished:
+    log their send-to-success time; late mode: hash and write their regions (the
+    pages are still intact: no forward has run since they were released)."""
+    import torch
+    from sglang.srt.runtime_context import get_parallel
+
+    log = os.environ.get(PD_TRANSFER_LOG_ENV)
+    rank = get_parallel().tp_rank
+    late = [r for r in done_reqs if r.rid in _LATE]
+    if late:
+        torch.cuda.synchronize()
+        pool = scheduler.token_to_kv_pool_allocator.get_kvcache()
+        for r in late:
+            room, tokens, pages, slot = _LATE.pop(r.rid)
+            records = region_records(pool, pages, slot)
+            write_record(
+                os.environ[PD_VERIFY_ENV],
+                "prefill",
+                room,
+                rank,
+                tokens,
+                pages.cpu().tolist(),
+                slot,
+                records,
+                mode="late",
+            )
+    if log:
+        with open(log, "a") as f:
+            for r in done_reqs:
+                sent = _SENT.pop(r.rid, None)
+                if sent is None:
+                    continue
+                f.write(
+                    json.dumps(
+                        {
+                            "rank": rank,
+                            "room": sent[2],
+                            "tokens": sent[1],
+                            "send_to_success_ms": round((now - sent[0]) * 1e3, 3),
+                            "t_done": now,
+                        }
+                    )
+                    + "\n"
+                )
+
+
+def install_prefill_hooks() -> None:
+    """The prefill and decode scheduler hooks of the byte check and the transfer log."""
+    if not (os.environ.get(PD_VERIFY_ENV) or os.environ.get(PD_TRANSFER_LOG_ENV)):
+        return
+    import time
+
     from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
     from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 
     original_send = SchedulerDisaggregationPrefillMixin.send_kv_chunk
-    if getattr(original_send, "_atom_v41_verify", False):
+    if getattr(original_send, "_atom_v41_hooks", False):
         return
+    original_poll = (
+        SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue
+    )
     original_verify = getattr(
         SchedulerDisaggregationDecodeMixin, "_verify_kv_checksums", None
     )
-    if original_verify is None:
-        raise RuntimeError(
-            f"{PD_VERIFY_ENV} needs SGLang's _verify_kv_checksums hook, which "
-            "this SGLang lacks; unset it"
-        )
+    if os.environ.get(PD_VERIFY_ENV):
+        verify_mode()
+        if original_verify is None:
+            raise RuntimeError(
+                f"{PD_VERIFY_ENV} needs SGLang's _verify_kv_checksums hook, which "
+                "this SGLang lacks; unset it"
+            )
 
     @functools.wraps(original_send)
     def send(self, req, last_chunk=False, end_idx=None):
-        if last_chunk and verify_enabled():
-            verify_request(self, req, "prefill")
+        if last_chunk:
+            if verify_enabled() and verify_mode() == "sync":
+                verify_request(self, req, "prefill")
+            note_send(self, req, time.time())
         return original_send(self, req, last_chunk=last_chunk, end_idx=end_idx)
 
-    @functools.wraps(original_verify)
-    def verify(self, batch):
-        original_verify(self, batch)
-        if verify_enabled():
-            for req in batch.reqs:
-                verify_request(self, req, "decode")
+    @functools.wraps(original_poll)
+    def poll(self, rids_to_check=None):
+        done = original_poll(self, rids_to_check)
+        if done:
+            flush_done(self, done, time.time())
+        return done
 
-    send._atom_v41_verify = True
+    send._atom_v41_hooks = True
     SchedulerDisaggregationPrefillMixin.send_kv_chunk = send
-    SchedulerDisaggregationDecodeMixin._verify_kv_checksums = verify
+    SchedulerDisaggregationPrefillMixin.process_disagg_prefill_inflight_queue = poll
+    if os.environ.get(PD_VERIFY_ENV):
+
+        @functools.wraps(original_verify)
+        def verify(self, batch):
+            original_verify(self, batch)
+            if verify_enabled():
+                for req in batch.reqs:
+                    verify_request(self, req, "decode")
+
+        SchedulerDisaggregationDecodeMixin._verify_kv_checksums = verify
