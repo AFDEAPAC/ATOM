@@ -83,6 +83,33 @@ def quantization_format(config) -> Literal["native", "fp4ptpc"]:
     return "fp4ptpc" if method == FP4PTPC_METHOD else "native"
 
 
+# fix8: the online-quant config that makes a native checkpoint an FP4PTPC one: the routed
+# experts to per-channel FP8 (`FP4PTPC_RECIPE`), nothing else.
+FP4PTPC_ONLINE_LAYERS = {"*.ffn.experts*": "ptpc_fp8"}
+
+
+def enable_fp4ptpc_online(hf_config, online_quant_config) -> bool:
+    """Build a NATIVE checkpoint as FP4PTPC when it is launched with exactly the
+    FP4PTPC recipe (`FP4PTPC_RECIPE`): its dense linears are then converted to
+    per-channel FP8 as the checkpoint is read (`model_loader.dsv41_ptpc_requant`),
+    by the rule of the published FP4PTPC checkpoint, and its routed experts by
+    the online quantization as before. Any other online config on a native
+    checkpoint is left for `validate_runtime_config` to refuse. True when enabled."""
+    if getattr(hf_config, "fp4ptpc", None) is not False or not online_quant_config:
+        return False
+    extra = set(online_quant_config) - {"layer_quant_config", "global_quant_config", "exclude_layer"}
+    if (
+        extra
+        or online_quant_config.get("layer_quant_config") != FP4PTPC_ONLINE_LAYERS
+        or online_quant_config.get("global_quant_config")
+        or online_quant_config.get("exclude_layer")
+    ):
+        return False
+    hf_config.fp4ptpc = True
+    hf_config.fp4ptpc_online = True
+    return True
+
+
 def _layer_ids(config, field, stop):
     values = tuple(getattr(config, field))
     if any(type(value) is not int or not 0 <= value < stop for value in values):
@@ -206,6 +233,10 @@ class DeepseekV41TextConfig(PretrainedConfig):
         # (`weights.draft_linears_converted`). The published conversion keeps
         # `mtp.` native, so this is False unless the checkpoint says otherwise.
         kwargs.setdefault("fp4ptpc_draft", False)
+        # fix8: a NATIVE checkpoint built as FP4PTPC, its dense linears converted to
+        # per-channel FP8 as they are read (`enable_fp4ptpc_online`). With `fp4ptpc`
+        # it keys the compile cache and the weight cache.
+        kwargs.setdefault("fp4ptpc_online", False)
         super().__init__(**kwargs)
         # transformers >= 5.13 folds rope_theta into rope_parameters when
         # rope_scaling is present and drops the top-level attribute the model

@@ -208,6 +208,8 @@ def compute_key(config, rank: int) -> dict:
         },
         # Online quantization included.
         "quant": quant.compute_hash() if quant else None,
+        # fix8: native checkpoint converted to FP4PTPC at load, never an FP4PTPC checkpoint's entry
+        "fp4ptpc_online": bool(getattr(hf, "fp4ptpc_online", False)),
         "options": {k: _setting(config, k) for k in _CONFIG_FIELDS},
         "env": {k: os.environ.get(k) for k in _ENV_VARS},
     }

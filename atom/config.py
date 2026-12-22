@@ -3310,6 +3310,10 @@ class Config:
             is not None
         ):
             self.stop_token_ids = [eos_ids] if isinstance(eos_ids, int) else eos_ids
+        if hasattr(self.hf_config, "fp4ptpc"):
+            from atom.models.deepseek_v41.config import enable_fp4ptpc_online
+
+            enable_fp4ptpc_online(self.hf_config, self.online_quant_config)
         self.quant_config = QuantizationConfig(
             self.hf_config,
             self.online_quant_config,

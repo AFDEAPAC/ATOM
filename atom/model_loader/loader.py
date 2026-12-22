@@ -44,6 +44,31 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
+
+def _dense_requant_iterator(model, hf_config, base):
+    """fix8: `base`, or `base` with the dense linears of a native DeepSeek-V4.1
+    checkpoint converted to FP4PTPC's per-channel FP8 as they are read (only when
+    `hf_config.fp4ptpc_online`; an FP4PTPC or any other checkpoint is untouched)."""
+    cfg = hf_config
+    if not hasattr(cfg, "fp4ptpc_online"):
+        cfg = getattr(getattr(model, "atom_config", None), "hf_config", None)
+    if not getattr(cfg, "fp4ptpc_online", False):
+        return base
+    from atom.model_loader.dsv41_ptpc_requant import (
+        expected_conversions,
+        is_eligible,
+        requant_weights,
+    )
+    from atom.models.deepseek_v41.weights import checkpoint_schema
+
+    expected = expected_conversions(checkpoint_schema(cfg))
+
+    def wrapped(path, disable_mmap, wants):
+        keep = lambda name: is_eligible(name) is not None or wants(name)  # noqa: E731
+        return requant_weights(base(path, disable_mmap, keep), expected, rank_tag())
+
+    return wrapped
+
 # Off in a process that only loads (a weight cache daemon sets it): the
 # servers that take its weights set up MoE communication themselves.
 MOE_PREPARE_FINALIZE = True
@@ -399,8 +424,10 @@ def load_model(
         default_weight_loader=default_weight_loader,
         fuse_shared_expert=_fuse_shared_expert,
         is_rank0=_is_rank0,
-        weights_iterator=(
-            safetensors_weights_iterator if units is None else units.weights_iterator
+        weights_iterator=_dense_requant_iterator(
+            model,
+            hf_config,
+            safetensors_weights_iterator if units is None else units.weights_iterator,
         ),
         online_quant_streamer=online_quant_streamer,
         groups=None if units is None else _groups(),

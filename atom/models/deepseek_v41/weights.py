@@ -143,7 +143,13 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
 
     # The format of a backbone linear the FP4PTPC conversion covers
     # (`layers.converted_linear_spec`).
-    backbone_linear = per_channel_linear if config.fp4ptpc else linear
+    # fix8: `fp4ptpc_online` builds the FP4PTPC model from a native checkpoint, which
+    # still stores the native names and 32x32 block scales.
+    backbone_linear = (
+        per_channel_linear
+        if config.fp4ptpc and not getattr(config, "fp4ptpc_online", False)
+        else linear
+    )
     draft_converted = config.fp4ptpc and getattr(config, "fp4ptpc_draft", False)
     d, h, hd = config.hidden_size, config.num_attention_heads, config.head_dim
     hc, mid = config.hc_mult, config.moe_intermediate_size
