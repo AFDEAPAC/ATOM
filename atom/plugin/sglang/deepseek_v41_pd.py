@@ -180,6 +180,31 @@ def replace_state_components(kv_args, pool) -> None:
     )
 
 
+def restore_decode_capacity(cls) -> None:
+    """A decode server's pre-allocation queue clamps its token capacity to the
+    model runner's ``swa_max_total_num_tokens`` when the worker is hybrid-SWA
+    and the allocator has no SWA tail pre-allocation. The proxy pool has no SWA
+    token pool (the window is the STATE ring; the sizing reports 0 SWA tokens),
+    so every request would be refused as exceeding a capacity of 0. Keep the
+    full-token capacity SGLang passed in."""
+    import inspect
+
+    original = cls.__init__
+    if getattr(original, "_atom_v41_pd", False):
+        return
+    signature = inspect.signature(original)
+
+    @functools.wraps(original)
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        if getattr(self.token_to_kv_pool, "is_atom_v41_proxy_pool", False):
+            given = signature.bind(self, *args, **kwargs).arguments["max_total_num_tokens"]
+            self.max_total_num_tokens = given
+
+    init._atom_v41_pd = True
+    cls.__init__ = init
+
+
 def install_v41_pd_patch() -> None:
     """Patch SGLang's PD state setup for the V4.1 proxy pool (PD launches only)."""
     from sglang.srt.runtime_context import get_disagg
@@ -212,6 +237,7 @@ def install_v41_pd_patch() -> None:
 
     setup._atom_v41_pd = True
     utils.setup_state_kv_args = setup
+    restore_decode_capacity(decode.DecodePreallocQueue)
     # Both modules imported the name already.
     prefill.setup_state_kv_args = setup
     decode.setup_state_kv_args = setup
