@@ -17,9 +17,10 @@ The decode server then starts the request with a plain DECODE row (SGLang's
 PREBUILT batch runs no forward): the transferred cursor is what
 ``PagedAttentionCache.prepare_state`` checks.
 
-``ATOM_V41_PD_VERIFY_DIR`` (same local directory on P and D) turns on a byte
-check of every registered region for each request: a diagnostic that
-synchronizes and copies to the CPU, never for performance runs.
+``ATOM_V41_PD_VERIFY_DIR`` (same local directory on P and D) installs a byte
+check of every registered region; it runs for the requests that arrive while
+``<dir>/ENABLE`` exists (a diagnostic that synchronizes and copies to the CPU,
+never for performance runs: remove the file for those).
 """
 
 from __future__ import annotations
@@ -244,6 +245,14 @@ def region_records(pool, pages, slot):
     return records
 
 
+def verify_enabled() -> bool:
+    """The byte check runs while ``<ATOM_V41_PD_VERIFY_DIR>/ENABLE`` exists, so one
+    server start can serve checked and unchecked requests (create or remove the
+    file; a request is checked on both sides only if it was on the prefill side)."""
+    root = os.environ.get(PD_VERIFY_ENV)
+    return bool(root) and os.path.exists(os.path.join(root, "ENABLE"))
+
+
 def verify_request(scheduler, req, role):
     import torch
     from sglang.srt.disaggregation.checksum import (
@@ -275,7 +284,10 @@ def verify_request(scheduler, req, role):
         "records": records,
     }
     if role == "decode":
-        expected = json.loads((root / f"{stem}.prefill.json").read_text())
+        recorded = root / f"{stem}.prefill.json"
+        if not recorded.exists():
+            return  # the prefill side did not check this request
+        expected = json.loads(recorded.read_text())
         result["mismatches"] = [
             k for k in records if records[k] != expected["records"].get(k)
         ]
@@ -323,15 +335,16 @@ def install_verify_hooks() -> None:
 
     @functools.wraps(original_send)
     def send(self, req, last_chunk=False, end_idx=None):
-        if last_chunk:
+        if last_chunk and verify_enabled():
             verify_request(self, req, "prefill")
         return original_send(self, req, last_chunk=last_chunk, end_idx=end_idx)
 
     @functools.wraps(original_verify)
     def verify(self, batch):
         original_verify(self, batch)
-        for req in batch.reqs:
-            verify_request(self, req, "decode")
+        if verify_enabled():
+            for req in batch.reqs:
+                verify_request(self, req, "decode")
 
     send._atom_v41_verify = True
     SchedulerDisaggregationPrefillMixin.send_kv_chunk = send
