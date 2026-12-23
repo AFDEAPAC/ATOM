@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
-// [sga059 fix6] ATOM_DSV41_FP8_KV_HIP_SPLITQK=1: variant of fp8_sparse_attention_gfx942.hip (same KV format, arguments and output layout).
+// ATOM_DSV41_FP8_KV_HIP_SPLITQK=1: variant of fp8_sparse_attention_gfx942.hip (same KV format, arguments and output layout).
 //  1. One query-operand tile per CTA: the CTA's two (token, split) pairs are the same token because the split count S is even
 //     (LDS 32,896 -> 16,448 B; the kernel no longer needs AGPRs).
 //  2. Split QK^T: the two waves of a pair each compute 8 of the 16 32-dim groups (and load only those key bytes and scale codes) and exchange

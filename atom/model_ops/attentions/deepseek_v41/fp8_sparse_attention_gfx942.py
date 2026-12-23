@@ -66,10 +66,10 @@ _BLOCK = 256
 @cache
 def _kernel():
     try:
-        # sga059 fix6: ATOM_DSV41_FP8_KV_HIP_SPLITQK=1 builds the split-QK copy (same kernel name, arguments and output layout)
+        # ATOM_DSV41_FP8_KV_HIP_SPLITQK=1 builds the split-QK copy (same kernel name, arguments and output layout)
         src = _SRC_SPLITQK if envs.ATOM_DSV41_FP8_KV_HIP_SPLITQK else _SRC
         if envs.ATOM_DSV41_FP8_KV_HIP_SPLITQK:
-            logger.warning("sga059 fix6: building the split-QK gfx942 FP8-KV attention kernel (ATOM_DSV41_FP8_KV_HIP_SPLITQK=1)")
+            logger.warning("Building the split-QK gfx942 FP8-KV attention kernel (ATOM_DSV41_FP8_KV_HIP_SPLITQK=1)")
         return hip_gfx942.load(src, (_SPLIT,))
     except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
         # hipcc's own message is in its stderr, which `CalledProcessError`

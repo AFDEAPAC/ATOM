@@ -37,11 +37,11 @@ _HIP_MIN_TOKENS = 6
 # Split counts of the HIP kernel: about 160 (token, split) pairs, two per CTA.
 _HIP_SPLITS = (20, 10, 5, 3, 2)
 _HIP_PAIRS = 160
-# sga059 fix6 (split-QK kernel, 2 CTAs a CU): even counts only, about 320 (token, split) pairs
+# Split-QK kernel (2 CTAs a CU): even counts only, about 320 (token, split) pairs
 _HIP_SPLITS_SPLITQK = (10, 8, 4, 2)
 _HIP_PAIRS_SPLITQK = 320
-# sga059 fix7: with the split-QK kernel the HIP path also serves 1-5 query tokens (decode at c1-c5) for the compressed layers
-# (at least this many keys a token), with 10 splits: 6-48% faster than the Triton path in the C-069 microbenchmark
+# With the split-QK kernel the HIP path also serves 1-5 query tokens (decode at c1-c5) for the compressed layers
+# (at least this many keys a token), with 10 splits: 6-48% faster than the Triton path in a microbenchmark
 _HIP_SPLITQK_MIN_KEYS = 160
 
 

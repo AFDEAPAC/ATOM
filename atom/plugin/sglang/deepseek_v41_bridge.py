@@ -289,7 +289,7 @@ def refuse_fp8_kv_without_backend(atom_config: Any) -> None:
         return
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
     if os.environ.get("ATOM_SGL_V41_FP8_KV_GFX942") == "1" and arch.startswith("gfx942"):
-        # sga059 fix5: serve the FP8 pool on gfx942 through the same BF16-query-over-MXFP8-planes
+        # Serve the FP8 pool on gfx942 through the same BF16-query-over-MXFP8-planes
         # attention (PR 3760 + PR 4143 HIP split-KV) that native ATOM's engine takes there.
         logger.warning(
             "ATOM_SGL_V41_FP8_KV_GFX942=1: serving FP8 KV on %s with the BF16-query attention "
